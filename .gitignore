@@ -9,6 +9,7 @@
 *.so.*
 *.dll
 *.dylib
+*.exe
 
 # Qt-es
 object_script.*.Release
@@ -139,3 +140,31 @@ tags
 
 ## Persistent undo
 [._]*.un~
+
+# CMake / Ninja artifacts (in-source and build dirs)
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+install_manifest.txt
+CPackConfig.cmake
+CPackSourceConfig.cmake
+*.ninja
+.ninja_deps
+.ninja_log
+
+# Machine-specific CMake presets
+CMakeUserPresets.json
+
+# Linux binaries / core dumps / logs
+a.out
+*.out
+core
+core.*
+vgcore.*
+*.log
+
+# clangd / language server cache
+.cache/
+.clangd/
