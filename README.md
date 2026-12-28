@@ -2,8 +2,10 @@
 
 Self-hosted мессенджер с голосом и видеотрансляциями. Нативные клиенты, без браузера.
 
-> **Статус: ранний прототип.** Сейчас в репозитории — QML-окно «Привет, мир» и заглушка сервера.
-> Ниже описан целевой дизайн и уже проверенное окружение сборки, а не работающая функциональность.
+> **Статус: ранний прототип.** Клиент захватывает камеру и экран и показывает их в QML-окне
+> с переключением источника; перед показом можно включить локальную петлю «кодирование →
+> декодирование». Сервер — заглушка. Сетевого тракта (RTP, сигналинг) ещё нет: ниже описан
+> целевой дизайн, а не работающая функциональность.
 
 ## Зачем
 
@@ -96,14 +98,74 @@ buffer, оценку полосы и логику форвардинга — э�
 ├── Dockerfile              # образ-компилятор под Debian 13
 ├── build_client.sh         # сборка клиента в контейнере
 ├── build_server.sh         # сборка сервера в контейнере
+├── tools/
+│   └── build_qt6d3d11_plugin.sh   # плагин qml6d3d11sink для MSYS2 CLANG64
 ├── client/
 │   ├── CMakeLists.txt
 │   ├── main.cpp
-│   └── Main.qml
+│   ├── Main.qml                 # окно предпросмотра, кнопка выбора источника
+│   ├── SourcePicker.qml         # список источников
+│   ├── VideoSourceModel.{h,cpp} # камеры (GstDeviceMonitor) + экраны
+│   ├── VideoPipeline.{h,cpp}    # захват → [кодек] → очередь → QML-приёмник
+│   ├── ScreenCastPortal.{h,cpp} # xdg-desktop-portal ScreenCast (только Linux)
+│   ├── VideoSurfaceD3D11.qml    # поверхность для Windows
+│   └── VideoSurfaceGL.qml       # поверхность для Linux
 └── server/
     ├── CMakeLists.txt
     └── main.cpp
 ```
+
+## Захват и предпросмотр
+
+Пайплайн предпросмотра: `источник → queue(leaky=downstream, 3 буфера) → QML-приёмник`.
+Переключение источника пересоздаёт пайплайн целиком.
+
+| Платформа | Источник | Приёмник |
+|---|---|---|
+| Windows | `mfvideosrc` (камера), `d3d11screencapturesrc` (монитор) | `qml6d3d11sink`, сцена Qt в D3D11 |
+| Linux | камеры из `GstDeviceMonitor`, экран/окно через PipeWire-портал | `glsinkbin` + `qml6glsink`, сцена Qt в OpenGL |
+
+Захват монитора на Windows остаётся в памяти D3D11 до самого рендера — копии через CPU нет.
+Камера отдаёт системную память, загрузка на GPU выполняется приёмником.
+
+На Linux список источников содержит пункт «Экран или окно (системный диалог)": выбор монитора
+или окна делает сам портал. GStreamer 1.26 с порталом не работает, поэтому `ScreenCastPortal`
+сам проводит сессию `CreateSession → SelectSources → Start → OpenPipeWireRemote` через QtDBus
+и отдаёт `pipewiresrc` node-id и дескриптор PipeWire. Сессия закрывается при остановке захвата.
+
+### Петля кодека (encode → decode)
+
+Флажок «Через кодек» включает второй вариант пайплайна:
+
+```
+источник → [d3d11download] → videoconvert → encoder → h264parse → decoder
+         → queue(leaky=downstream, 3 буфера) → QML-приёмник
+```
+
+Прямой предпросмотр `источник → queue → приёмник` сохранён и остаётся режимом по умолчанию.
+Переключение режима, как и смена источника, пересоздаёт пайплайн целиком; для экранного
+источника на Linux портал заново спрашивает, что захватывать.
+
+Смысл петли — место под транспорт: между `encoder` и `decoder` позже встанут отправка и
+получение пакетов (`webrtcbin`). Отсюда `config-interval=-1` у `h264parse`: SPS/PPS идут
+перед каждым ключевым кадром, чтобы получатель мог начать декодирование с любого IDR.
+
+Кодек — H.264. Берётся первый элемент, который создался и перешёл в READY: аппаратные
+элементы регистрируются только при наличии драйвера, поэтому порядок задаёт предпочтение.
+
+| | Кодировщики (аппаратные → программные) | Декодировщики |
+|---|---|---|
+| Windows | `nvd3d11h264enc`, `nvautogpuh264enc`, `mfh264enc`, `qsvh264enc`, `amfh264enc`, `x264enc`, `openh264enc` | `d3d11h264dec`, `qsvh264dec`, `avdec_h264`, `openh264dec` |
+| Linux | `vah264enc`, `nvautogpuh264enc`, `nvh264enc`, `qsvh264enc`, `x264enc`, `openh264enc` | `vah264dec`, `nvh264dec`, `qsvh264dec`, `avdec_h264`, `openh264dec` |
+
+Выбранная пара показывается в окне рядом с именем источника. Для `x264enc` включаются
+`tune=zerolatency` и `speed-preset=ultrafast`: значения по умолчанию рассчитаны на запись
+файла, а не на живой тракт.
+
+Перед кодировщиком кадры приводятся к системной памяти. На Windows `d3d11download` снимает
+кадры экрана с GPU (для системных буферов камеры он работает как passthrough), `videoconvert`
+согласует формат. Zero-copy в этой ветке пока нет: аппаратный кодировщик получает системный
+буфер и загружает его на GPU сам.
 
 ## Сборка
 
@@ -119,7 +181,9 @@ docker build -t debian13-build .
 ./build_server.sh
 ```
 
-Скрипты собирают **Debug + ASan/UBSan** через clang++. Переключатели:
+Скрипты собирают **Debug + ASan/UBSan** через clang++. Статический рантайм санитайзеров
+даёт пакет `libclang-rt-dev` — он есть в образе, без него линковка `-fsanitize=address`
+падает на отсутствующем `libclang_rt.asan.a`. Переключатели:
 
 ```bash
 SANITIZE=0 ./build_client.sh                  # без санитайзеров
@@ -141,14 +205,30 @@ sudo apt install -y build-essential cmake ninja-build pkg-config clang lld llvm 
 
 # рантайм для запуска
 sudo apt install -y qml6-module-qtquick qml6-module-qtquick-window \
+  qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-templates \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-  gstreamer1.0-libav gstreamer1.0-nice gstreamer1.0-pipewire
+  gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-nice gstreamer1.0-pipewire
+
+# захват экрана: портал и бэкенд под своё окружение (gnome / kde / gtk / wlr)
+sudo apt install -y pipewire xdg-desktop-portal xdg-desktop-portal-gtk
 
 cmake -S client -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
 ```
 
+Захват экрана требует запущенного `xdg-desktop-portal` и бэкенда под текущее окружение
+рабочего стола. Проверить, что интерфейс ScreenCast доступен:
+
+```bash
+busctl --user call org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop \
+  org.freedesktop.DBus.Properties Get ss org.freedesktop.portal.ScreenCast version
+```
+
 `libgstreamer-plugins-bad1.0-dev` обязателен: `gstreamer-webrtc-1.0.pc` лежит именно в нём.
+
+`gstreamer1.0-plugins-ugly` нужен для `x264enc` (GPL). Без него программный фолбэк —
+`openh264enc` из `plugins-bad`; аппаратные `va` и `qsv` тоже лежат в `plugins-bad`
+и регистрируются только при наличии драйвера.
 
 ### Вариант 3: Windows, MSYS2 CLANG64
 
@@ -168,7 +248,27 @@ pacman -S --needed \
   mingw-w64-clang-x86_64-ffmpeg mingw-w64-clang-x86_64-dav1d mingw-w64-clang-x86_64-opus
 ```
 
-`gst-plugins-rs` даёт `dav1ddec`, `rtpgccbwe`, `webrtcsink`, `whipclientsink` и `qml6d3d11sink`.
+`gst-plugins-rs` даёт `dav1ddec`, `rtpgccbwe`, `webrtcsink`, `whipclientsink`.
+
+`qml6d3d11sink` в пакетах MSYS2 **нет**: это C++-плагин `ext/qt6d3d11` из gst-plugins-bad.
+Собирается один раз, версия исходников берётся под установленный GStreamer:
+
+```bash
+./tools/build_qt6d3d11_plugin.sh
+```
+
+Скрипт кладёт `libgstqt6d3d11.dll` в `third_party/qt6d3d11/`, CMake находит его там сам
+и копирует в `gst-plugins/` рядом с исполняемым файлом. Путь можно переопределить через
+`-DGROGAR_QT6D3D11_PLUGIN=...`. Без этого плагина видео на Windows не работает.
+
+Сборка и запуск:
+
+```bash
+cmake -S client -B client/build-clang64 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER=clang++
+cmake --build client/build-clang64
+./client/build-clang64/Grogar.exe
+```
 
 ### libdatachannel
 
@@ -215,7 +315,7 @@ sudo apt install llvm
 ```bash
 ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-./build-deb13-client-debug/HelloQml
+./build-deb13-client-debug/Grogar
 ```
 
 `detect_leaks=0` на старте намеренно: Qt и GLib держат глобальные синглтоны до конца процесса,
@@ -231,6 +331,17 @@ LSan выдаёт сотни ложных «утечек». Включайте �
   перечисляет `av1_nvenc` независимо от железа. Для отладки AV1-тракта есть `svtav1enc`.
 - **WSL не годится для проверки медиатракта.** Захват рабочего стола, AEC, zero-copy рендер
   и реальную задержку glass-to-glass там не проверить. WSL — для сборки и серверной логики.
+  Контейнер сборки тоже без рабочего стола: портал там не отвечает, Linux-захват проверяется
+  только на реальной машине с рабочим столом.
+- **Linux-захват экрана не проверен на железе.** Ветка с порталом собрана под Debian 13,
+  но прогон в живой сессии Wayland/X11 ещё не выполнялся.
+- **Петля кодека на Linux не проверена на железе.** Сборка под Debian 13 проходит. В образе
+  сборки нет рантайм-плагинов GStreamer, прогнать цепочку там нельзя; программная связка
+  `x264enc → h264parse → avdec_h264` проверена через `gst-launch-1.0` в MSYS2 CLANG64.
+  Аппаратные `va`/`qsv`/`nv` регистрируются только при наличии драйвера, их выбор проверяется
+  на реальной машине.
+- **В петле кодека нет zero-copy.** Кадры экрана снимаются с GPU в системную память перед
+  кодировщиком и загружаются обратно внутри него. Прямой предпросмотр zero-copy сохраняет.
 - **libdatachannel не покрывает SFU-логику.** RTX-история, агрегация PLI, кэш последнего IDR,
   выбор слоя и пересчёт TWCC на каждом плече — пишутся вручную.
 - **Санитайзеры на слабом железе.** ASan даёт ~2× замедление и 2–3× расход памяти; поверх `-O0`
@@ -240,12 +351,16 @@ LSan выдаёт сотни ложных «утечек». Включайте �
 
 - [x] Каркас клиента на Qt6/QML, AOT-компиляция QML
 - [x] Окружения сборки: MSYS2, Debian 13 (контейнер + нативно)
-- [ ] Переименование таргета `HelloQml` → `Grogar`
+- [x] Переименование таргета `HelloQml` → `Grogar`
+- [x] Предпросмотр захвата в QML с выбором источника (Windows: камера проверена на железе)
+- [x] Локальная петля H.264 в пайплайне: захват → кодирование → декодирование → показ,
+      переключается флажком «Через кодек»; прямой предпросмотр сохранён
 - [ ] Сборка libdatachannel в образе, интеграция в сервер
 - [ ] Сквозной видеопуть: захват монитора → NVENC HEVC → RTP → декод → рендер в QML
 - [ ] Сигналинг и SFU-форвардинг
 - [ ] Opus + AEC, per-user громкость
-- [ ] Захват окна (WGC) и захват через PipeWire-портал
+- [ ] Захват экрана через PipeWire-портал: код написан, проверка на Debian 13 не выполнена
+- [ ] Захват окна (WGC) на Windows
 - [ ] Постоянные чаты, картинки, выбор хранилища (диск / S3)
 - [ ] Android
 - [ ] E2EE поверх SRTP (SFU — hop-by-hop, приватность требует отдельного слоя)

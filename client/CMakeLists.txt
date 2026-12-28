@@ -1,22 +1,91 @@
-cmake_minimum_required(VERSION 3.16)
-project(HelloQml VERSION 0.1 LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.21)
+project(Grogar VERSION 0.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Quick Qml)
-qt_standard_project_setup(REQUIRES 6.5)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Quick Qml QuickControls2)
+qt_standard_project_setup(REQUIRES 6.8)
 
-qt_add_executable(HelloQml main.cpp)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GStreamer REQUIRED IMPORTED_TARGET gstreamer-1.0)
 
-qt_add_qml_module(HelloQml
-    URI HelloQml
-    VERSION 1.0
-    QML_FILES Main.qml
+# qml6d3d11sink (gst-plugins-bad) существует только под Windows,
+# на Linux рендер идёт через qml6glsink (gst-plugins-good).
+if(WIN32)
+    set(GROGAR_VIDEO_SURFACE VideoSurfaceD3D11.qml)
+else()
+    set(GROGAR_VIDEO_SURFACE VideoSurfaceGL.qml)
+endif()
+
+configure_file(${GROGAR_VIDEO_SURFACE} ${CMAKE_CURRENT_BINARY_DIR}/VideoSurface.qml COPYONLY)
+set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/VideoSurface.qml
+    PROPERTIES QT_RESOURCE_ALIAS VideoSurface.qml)
+
+# Захват экрана на Linux идёт через xdg-desktop-portal, для D-Bus нужен Qt6::DBus.
+set(GROGAR_PORTAL_SOURCES "")
+if(NOT WIN32)
+    find_package(Qt6 6.8 REQUIRED COMPONENTS DBus)
+    set(GROGAR_PORTAL_SOURCES ScreenCastPortal.h ScreenCastPortal.cpp)
+endif()
+
+qt_add_executable(Grogar
+    main.cpp
+    VideoSourceModel.h
+    VideoSourceModel.cpp
+    VideoPipeline.h
+    VideoPipeline.cpp
+    ${GROGAR_PORTAL_SOURCES}
 )
 
-target_link_libraries(HelloQml PRIVATE Qt6::Quick)
+# Каталог модуля не должен совпадать с путём исполняемого файла: на Linux
+# таргет Grogar и URI Grogar иначе сталкиваются в ${binary_dir}/Grogar.
+qt_add_qml_module(Grogar
+    URI Grogar
+    VERSION 1.0
+    OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/qml/Grogar
+    QML_FILES
+        Main.qml
+        SourcePicker.qml
+        ${CMAKE_CURRENT_BINARY_DIR}/VideoSurface.qml
+)
 
-#set_target_properties(HelloQml PROPERTIES
-#    QT_QMLCACHEGEN_ARGUMENTS "--verbose"
-#)
+target_link_libraries(Grogar PRIVATE
+    Qt6::Quick
+    Qt6::QuickControls2
+    PkgConfig::GStreamer
+)
+
+if(NOT WIN32)
+    target_link_libraries(Grogar PRIVATE Qt6::DBus)
+    target_compile_definitions(Grogar PRIVATE GROGAR_HAVE_PORTAL)
+endif()
+
+if(WIN32)
+    target_link_libraries(Grogar PRIVATE user32)
+
+    set(GROGAR_QT6D3D11_PLUGIN "" CACHE FILEPATH
+        "Путь к libgstqt6d3d11.dll (по умолчанию ищется в third_party)")
+
+    set(GROGAR_PLUGIN_FILE "${GROGAR_QT6D3D11_PLUGIN}")
+    if(NOT GROGAR_PLUGIN_FILE)
+        file(GLOB GROGAR_PLUGIN_CANDIDATES CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/qt6d3d11/libgstqt6d3d11.dll"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/gst-plugins-bad-*/build-qt6d3d11/ext/qt6d3d11/libgstqt6d3d11.dll")
+        if(GROGAR_PLUGIN_CANDIDATES)
+            list(GET GROGAR_PLUGIN_CANDIDATES 0 GROGAR_PLUGIN_FILE)
+        endif()
+    endif()
+
+    if(GROGAR_PLUGIN_FILE)
+        add_custom_command(TARGET Grogar POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:Grogar>/gst-plugins"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${GROGAR_PLUGIN_FILE}" "$<TARGET_FILE_DIR:Grogar>/gst-plugins"
+            COMMENT "Копирую плагин qml6d3d11 в gst-plugins")
+    else()
+        message(WARNING
+            "libgstqt6d3d11.dll не найден: запусти tools/build_qt6d3d11_plugin.sh "
+            "в shell MSYS2 CLANG64, иначе видео на Windows не заработает")
+    endif()
+endif()

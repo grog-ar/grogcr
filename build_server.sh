@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Клиент под Debian 13 (ноутбук). Debug + ASan/UBSan, clang++.
+# Сервер под Debian 13 (VPS). Debug + ASan/UBSan, clang++.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 IMAGE="${IMAGE:-debian13-build}"
 BUILD_TYPE="${BUILD_TYPE:-Debug}"
 SANITIZE="${SANITIZE:-1}"
-BUILD_DIR="${BUILD_DIR:-build-deb13-client-debug}"
+BUILD_DIR="${BUILD_DIR:-build-deb13-server-debug}"
 JOBS="${JOBS:-$(nproc)}"
 
 command -v docker >/dev/null 2>&1 || { echo "docker не найден" >&2; exit 1; }
@@ -34,7 +34,7 @@ dock() {
         "$IMAGE" "$@"
 }
 
-dock cmake -S client -B "$BUILD_DIR" -G Ninja \
+dock cmake -S server -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
     -DCMAKE_C_COMPILER=clang \
     -DCMAKE_CXX_COMPILER=clang++ \
@@ -48,4 +48,4 @@ dock cmake -S client -B "$BUILD_DIR" -G Ninja \
 
 dock cmake --build "$BUILD_DIR" --parallel "$JOBS"
 
-echo "==> готово: $BUILD_DIR/HelloQml"
+find "$ROOT/$BUILD_DIR" -maxdepth 1 -type f -executable -printf '==> готово: %p\n'

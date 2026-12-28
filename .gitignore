@@ -168,3 +168,8 @@ vgcore.*
 # clangd / language server cache
 .cache/
 .clangd/
+
+# Vendored third-party sources and their build trees
+third_party/
+
+.qwen/
