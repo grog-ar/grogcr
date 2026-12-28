@@ -1,7 +1,7 @@
 FROM debian:13
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      build-essential cmake ninja-build pkg-config git \
+      build-essential cmake ninja-build pkg-config git ca-certificates \
       clang lld llvm libclang-rt-dev \
       libssl-dev libsrtp2-dev \
       qt6-base-dev qt6-declarative-dev qt6-declarative-dev-tools \
@@ -21,5 +21,20 @@ RUN set -eux; \
         b="$(basename "$f")"; \
         ln -sf "$f" "$want/${b%-x86_64.*}.${b##*.}"; \
     done
+
+# libdatachannel в репозиториях Debian нет — собираем из исходников.
+# Статическая библиотека со встроенными libsrtp/libjuice/usrsctp: бинарник сервера
+# переносится из контейнера в WSL без .so-зависимостей (нужны только libssl/libstdc++).
+# --recursive обязателен: подмодули. NO_MEDIA=OFF (по умолчанию) — нужен транспорт RTP.
+RUN git clone --depth 1 --branch v0.25.0 --recursive \
+      https://github.com/paullouisageneau/libdatachannel.git /tmp/libdatachannel \
+ && cmake -S /tmp/libdatachannel -B /tmp/libdatachannel-build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DNO_EXAMPLES=ON -DNO_TESTS=ON \
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+ && cmake --build /tmp/libdatachannel-build \
+ && cmake --install /tmp/libdatachannel-build \
+ && rm -rf /tmp/libdatachannel /tmp/libdatachannel-build
 
 WORKDIR /work

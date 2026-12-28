@@ -4,11 +4,14 @@ project(Grogar VERSION 0.1 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Quick Qml QuickControls2)
+find_package(Qt6 6.8 REQUIRED COMPONENTS Quick Qml QuickControls2 WebSockets)
 qt_standard_project_setup(REQUIRES 6.8)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GStreamer REQUIRED IMPORTED_TARGET gstreamer-1.0)
+# webrtcbin и GstWebRTCRTPTransceiver (FEC на трансивере): pc-файл лежит
+# в libgstreamer-plugins-bad1.0-dev (Debian) / gst-plugins-bad (MSYS2).
+pkg_check_modules(GST_WEBRTC REQUIRED IMPORTED_TARGET gstreamer-webrtc-1.0)
 
 # qml6d3d11sink (gst-plugins-bad) существует только под Windows,
 # на Linux рендер идёт через qml6glsink (gst-plugins-good).
@@ -35,6 +38,8 @@ endif()
 
 qt_add_executable(Grogar
     main.cpp
+    SignalingClient.h
+    SignalingClient.cpp
     VideoSourceModel.h
     VideoSourceModel.cpp
     VideoPipeline.h
@@ -57,8 +62,13 @@ qt_add_qml_module(Grogar
 target_link_libraries(Grogar PRIVATE
     Qt6::Quick
     Qt6::QuickControls2
+    Qt6::WebSockets
     PkgConfig::GStreamer
+    PkgConfig::GST_WEBRTC
 )
+
+# gst/webrtc — нестабильный API gst-plugins-bad, заголовок предупреждает без этого макроса.
+target_compile_definitions(Grogar PRIVATE GST_USE_UNSTABLE_API)
 
 if(NOT WIN32)
     target_link_libraries(Grogar PRIVATE Qt6::DBus PkgConfig::XCB)

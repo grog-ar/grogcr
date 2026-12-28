@@ -54,19 +54,29 @@ ApplicationWindow {
             }
 
             CheckBox {
-                text: "Через кодек"
-                checked: videoPipeline.codecEnabled
-                onToggled: videoPipeline.codecEnabled = checked
+                text: "Через сервер"
+                checked: videoPipeline.serverEnabled
+                onToggled: videoPipeline.serverEnabled = checked
             }
 
             ComboBox {
                 Layout.preferredWidth: 250
-                enabled: videoPipeline.codecEnabled
+                enabled: videoPipeline.serverEnabled
                 model: videoPipeline.encoderOptions
                 textRole: "label"
                 valueRole: "id"
                 currentIndex: indexOfValue(videoPipeline.encoderChoice)
                 onActivated: videoPipeline.encoderChoice = currentValue
+            }
+
+            TextField {
+                Layout.preferredWidth: 230
+                enabled: videoPipeline.serverEnabled
+                text: videoPipeline.serverAddress
+                placeholderText: "ws://spiel.crabdance.com:8000"
+                selectByMouse: true
+                color: "#c8ccd2"
+                onEditingFinished: videoPipeline.serverAddress = text
             }
 
             Label {

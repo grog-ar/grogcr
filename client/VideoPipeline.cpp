@@ -1,7 +1,13 @@
 #include "VideoPipeline.h"
+#include "SignalingClient.h"
 #include "VideoSourceModel.h"
 
+#include <QDebug>
+#include <QMetaObject>
+#include <QStringList>
+#include <QUrl>
 #include <QVariantMap>
+#include <gst/webrtc/webrtc.h>
 #include <span>
 
 #ifdef Q_OS_WIN
@@ -125,6 +131,43 @@ const char *parserFor(Codec codec)
     return nullptr;
 }
 
+const char *payloaderFor(Codec codec)
+{
+    switch (codec) {
+    case Codec::H264: return "rtph264pay";
+    case Codec::HEVC: return "rtph265pay";
+    case Codec::AV1:  return "rtpav1pay";
+    }
+    return nullptr;
+}
+
+const char *depayloadersFor(Codec codec)
+{
+    switch (codec) {
+    case Codec::H264: return "rtph264depay";
+    case Codec::HEVC: return "rtph265depay";
+    case Codec::AV1:  return "rtpav1depay";
+    }
+    return nullptr;
+}
+
+bool codecFromEncodingName(const gchar *encoding, Codec &codec)
+{
+    if (g_ascii_strcasecmp(encoding, "H264") == 0) {
+        codec = Codec::H264;
+        return true;
+    }
+    if (g_ascii_strcasecmp(encoding, "H265") == 0) {
+        codec = Codec::HEVC;
+        return true;
+    }
+    if (g_ascii_strcasecmp(encoding, "AV1") == 0) {
+        codec = Codec::AV1;
+        return true;
+    }
+    return false;
+}
+
 // Элемент может быть зарегистрирован, но не работать без драйвера: переход в READY это отсекает.
 GstElement *makeFirstAvailable(std::span<const char *const> factories, QString &chosen)
 {
@@ -152,6 +195,48 @@ bool encoderUsable(const char *factory)
     gst_element_set_state(element, GST_STATE_NULL);
     gst_object_unref(element);
     return usable;
+}
+
+struct OfferCtx {
+    VideoPipeline *pipeline;
+    GstElement *webrtc; // владеет ссылкой
+};
+
+const char *iceConnectionStateName(GstWebRTCICEConnectionState state)
+{
+    switch (state) {
+    case GST_WEBRTC_ICE_CONNECTION_STATE_NEW:          return "new";
+    case GST_WEBRTC_ICE_CONNECTION_STATE_CHECKING:     return "checking";
+    case GST_WEBRTC_ICE_CONNECTION_STATE_CONNECTED:    return "connected";
+    case GST_WEBRTC_ICE_CONNECTION_STATE_COMPLETED:    return "completed";
+    case GST_WEBRTC_ICE_CONNECTION_STATE_FAILED:       return "failed";
+    case GST_WEBRTC_ICE_CONNECTION_STATE_DISCONNECTED: return "disconnected";
+    case GST_WEBRTC_ICE_CONNECTION_STATE_CLOSED:       return "closed";
+    }
+    return "?";
+}
+
+const char *peerConnectionStateName(GstWebRTCPeerConnectionState state)
+{
+    switch (state) {
+    case GST_WEBRTC_PEER_CONNECTION_STATE_NEW:          return "new";
+    case GST_WEBRTC_PEER_CONNECTION_STATE_CONNECTING:   return "connecting";
+    case GST_WEBRTC_PEER_CONNECTION_STATE_CONNECTED:    return "connected";
+    case GST_WEBRTC_PEER_CONNECTION_STATE_DISCONNECTED: return "disconnected";
+    case GST_WEBRTC_PEER_CONNECTION_STATE_FAILED:       return "failed";
+    case GST_WEBRTC_PEER_CONNECTION_STATE_CLOSED:       return "closed";
+    }
+    return "?";
+}
+
+// notify приходит из потока webrtcbin; здесь только логирование, Qt-объекты не трогаем.
+void onWebrtcStateNotify(GObject *webrtc, GParamSpec *, gpointer)
+{
+    auto ice = GST_WEBRTC_ICE_CONNECTION_STATE_NEW;
+    auto pc = GST_WEBRTC_PEER_CONNECTION_STATE_NEW;
+    g_object_get(webrtc, "ice-connection-state", &ice, "connection-state", &pc, nullptr);
+    qInfo() << "Соединение: ICE =" << iceConnectionStateName(ice)
+            << ", PeerConnection =" << peerConnectionStateName(pc);
 }
 
 } // namespace
@@ -185,6 +270,7 @@ VideoPipeline::VideoPipeline(VideoSourceModel *sources, QObject *parent)
     }
 
     connect(&busTimer_, &QTimer::timeout, this, &VideoPipeline::pollBus);
+    connectSignaling();
 
 #ifdef GROGAR_HAVE_X11
     connect(&x11Timer_, &QTimer::timeout, this, &VideoPipeline::pollX11Window);
@@ -280,15 +366,28 @@ void VideoPipeline::setPendingMessage(const QString &text)
     emit pendingMessageChanged();
 }
 
-void VideoPipeline::setCodecEnabled(bool value)
+void VideoPipeline::setServerEnabled(bool value)
 {
-    if (codecEnabled_ == value)
+    if (serverEnabled_ == value)
         return;
-    codecEnabled_ = value;
-    emit codecEnabledChanged();
+    serverEnabled_ = value;
+    emit serverEnabledChanged();
 
     // Состав звеньев меняется, поэтому пайплайн пересоздаётся целиком.
     if (active() && currentRow_ >= 0)
+        select(currentRow_);
+}
+
+void VideoPipeline::setServerAddress(const QString &value)
+{
+    if (serverAddress_ == value)
+        return;
+    serverAddress_ = value;
+    emit serverAddressChanged();
+
+    // Новый адрес читается только при создании пайплайна — переподключаемся сразу.
+    // В прямом предпросмотре адрес не используется, пересоздавать нечего.
+    if (active() && serverEnabled_ && currentRow_ >= 0)
         select(currentRow_);
 }
 
@@ -307,7 +406,7 @@ void VideoPipeline::setEncoderChoice(const QString &value)
     encoderChoice_ = value;
     emit encoderChoiceChanged();
 
-    // Как и смена режима кодека, смена кодировщика пересоздаёт пайплайн целиком.
+    // Как и смена режима, смена кодировщика пересоздаёт пайплайн целиком.
     if (active() && currentRow_ >= 0)
         select(currentRow_);
 }
@@ -442,6 +541,49 @@ void VideoPipeline::pollWgcWindow()
 }
 #endif
 
+GstElement *VideoPipeline::createOutput()
+{
+    GstElement *sink = gst_element_factory_make(kSinkFactory, nullptr);
+    if (!sink) {
+        setError(QStringLiteral("Не удалось создать %1").arg(QLatin1StringView(kSinkFactory)));
+        return nullptr;
+    }
+    g_object_set(sink, "widget", videoItem_.data(), "force-aspect-ratio", TRUE, nullptr);
+
+#ifndef Q_OS_WIN
+    // qml6glsink принимает только GLMemory, glsinkbin добавляет glupload/glcolorconvert.
+    GstElement *output = gst_element_factory_make("glsinkbin", nullptr);
+    if (!output) {
+        gst_object_unref(sink);
+        setError(QStringLiteral("Не удалось создать glsinkbin"));
+        return nullptr;
+    }
+    g_object_set(output, "sink", sink, nullptr);
+    gst_object_unref(sink);
+    return output;
+#else
+    return sink;
+#endif
+}
+
+GstElement *VideoPipeline::createLeakyQueue()
+{
+    GstElement *queue = gst_element_factory_make("queue", nullptr);
+    if (!queue) {
+        setError(QStringLiteral("Не удалось создать очередь"));
+        return nullptr;
+    }
+    // Живой источник без очереди даёт basesink warning о нехватке буферизации
+    // под processing deadline; leaky=downstream сбрасывает устаревшие кадры.
+    g_object_set(queue,
+                 "max-size-buffers", 3u,
+                 "max-size-bytes", 0u,
+                 "max-size-time", static_cast<guint64>(0),
+                 "leaky", 2,
+                 nullptr);
+    return queue;
+}
+
 void VideoPipeline::startWithSource(GstElement *source, const QString &name, quint32 x11Window)
 {
     if (!source) {
@@ -456,33 +598,10 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name, qui
             gst_object_unref(element);
     };
 
-    GstElement *sink = gst_element_factory_make(kSinkFactory, nullptr);
-    if (!sink) {
-        discard();
-        setError(QStringLiteral("Не удалось создать %1").arg(QLatin1StringView(kSinkFactory)));
-        return;
-    }
-    g_object_set(sink, "widget", videoItem_.data(), "force-aspect-ratio", TRUE, nullptr);
-
-    GstElement *output = sink;
-#ifndef Q_OS_WIN
-    // qml6glsink принимает только GLMemory, glsinkbin добавляет glupload/glcolorconvert.
-    output = gst_element_factory_make("glsinkbin", nullptr);
-    if (!output) {
-        gst_object_unref(sink);
-        discard();
-        setError(QStringLiteral("Не удалось создать glsinkbin"));
-        return;
-    }
-    g_object_set(output, "sink", sink, nullptr);
-    gst_object_unref(sink);
-#endif
-
 #ifdef GROGAR_HAVE_X11
     if (x11Window != 0) {
         GstElement *crop = gst_element_factory_make("videocrop", nullptr);
         if (!crop) {
-            gst_object_unref(output);
             discard();
             setError(QStringLiteral("Не удалось создать videocrop"));
             return;
@@ -490,7 +609,6 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name, qui
         const QRect geometry = X11Capture::windowGeometry(x11Window);
         if (!geometry.isValid()) {
             gst_object_unref(crop);
-            gst_object_unref(output);
             discard();
             setError(QStringLiteral("Окно больше недоступно"));
             return;
@@ -505,34 +623,66 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name, qui
     }
 #endif
 
-    if (codecEnabled_) {
-        const QVector<GstElement *> codec = createCodecStages();
-        if (codec.isEmpty()) {
-            gst_object_unref(output);
+    if (serverEnabled_) {
+        // Отправка: encoder → parser → rtppay → webrtcbin. Приём строится по pad-added.
+        const QVector<GstElement *> stages = createServerStages();
+        if (stages.isEmpty()) {
             discard();
             return;
         }
-        chain.append(codec);
-    }
+        chain.append(stages);
 
-    GstElement *queue = gst_element_factory_make("queue", nullptr);
-    if (!queue) {
-        gst_object_unref(output);
-        discard();
-        setError(QStringLiteral("Не удалось создать очередь"));
-        return;
-    }
-    // Живой источник без очереди даёт basesink warning о нехватке буферизации
-    // под processing deadline; leaky=downstream сбрасывает устаревшие кадры.
-    g_object_set(queue,
-                 "max-size-buffers", 3u,
-                 "max-size-bytes", 0u,
-                 "max-size-time", static_cast<guint64>(0),
-                 "leaky", 2,
-                 nullptr);
+        // webrtcbin выдаёт sink-пад только при наличии ICE/DTLS-элементов в реестре
+        // (gstwebrtcbin.c: _have_nice_elements/_have_dtls_elements). Без них запрос
+        // пада возвращает NULL, линковка рвётся на шаблонных caps, а MISSING_PLUGIN
+        // уходит на bus, который до запуска пайплайна никто не читает.
+        QStringList missing;
+        for (const char *feature : { "nicesrc", "nicesink", "dtlsenc", "dtlsdec" }) {
+            GstPluginFeature *f = gst_registry_lookup_feature(gst_registry_get(), feature);
+            if (f)
+                gst_object_unref(f);
+            else
+                missing.append(QLatin1StringView(feature));
+        }
+        if (!missing.isEmpty()) {
+            discard();
+            setError(QStringLiteral("Не хватает элементов GStreamer: %1.\n"
+                                    "Debian: sudo apt install gstreamer1.0-nice "
+                                    "gstreamer1.0-plugins-bad")
+                         .arg(missing.join(QStringLiteral(", "))));
+            return;
+        }
 
-    chain.append(queue);
-    chain.append(output);
+        webrtc_ = gst_element_factory_make("webrtcbin", "grogar-webrtc");
+        if (!webrtc_) {
+            discard();
+            setError(QStringLiteral("Элемент GStreamer webrtcbin недоступен"));
+            return;
+        }
+        // Джиттер-буфер живёт внутри webrtcbin (rtpjitterbuffer), задержка — его latency.
+        g_object_set(webrtc_, "latency", 100u, nullptr);
+        g_signal_connect(webrtc_, "on-negotiation-needed", G_CALLBACK(onNegotiationNeeded), this);
+        g_signal_connect(webrtc_, "on-ice-candidate", G_CALLBACK(onIceCandidate), this);
+        g_signal_connect(webrtc_, "pad-added", G_CALLBACK(onPadAdded), this);
+        g_signal_connect(webrtc_, "notify::ice-connection-state",
+                         G_CALLBACK(onWebrtcStateNotify), nullptr);
+        g_signal_connect(webrtc_, "notify::connection-state",
+                         G_CALLBACK(onWebrtcStateNotify), nullptr);
+        chain.append(webrtc_);
+    } else {
+        GstElement *queue = createLeakyQueue();
+        GstElement *output = createOutput();
+        if (!queue || !output) {
+            if (queue)
+                gst_object_unref(queue);
+            if (output)
+                gst_object_unref(output);
+            discard();
+            return;
+        }
+        chain.append(queue);
+        chain.append(output);
+    }
 
     pipeline_ = gst_pipeline_new("grogar-preview");
     for (GstElement *element : chain)
@@ -540,9 +690,48 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name, qui
 
     for (qsizetype i = 1; i < chain.size(); ++i) {
         if (!gst_element_link(chain[i - 1], chain[i])) {
-            setError(QStringLiteral("Не согласовали формат: %1 → %2")
+            // Одних имён элементов мало: показываем caps отправного пада и sink-шаблонов
+            // приёмника, чтобы было видно, что именно не согласовалось.
+            GstPad *srcPad = gst_element_get_static_pad(chain[i - 1], "src");
+            GstCaps *srcCaps = srcPad ? gst_pad_query_caps(srcPad, nullptr) : nullptr;
+            gchar *srcText = srcCaps ? gst_caps_to_string(srcCaps) : nullptr;
+            GstCaps *dstCaps = gst_caps_new_empty();
+            for (GList *l = gst_element_get_pad_template_list(chain[i]); l; l = l->next) {
+                auto *t = static_cast<GstPadTemplate *>(l->data);
+                if (GST_PAD_TEMPLATE_DIRECTION(t) == GST_PAD_SINK)
+                    gst_caps_append(dstCaps, gst_caps_copy(gst_pad_template_get_caps(t)));
+            }
+            gchar *dstText = gst_caps_to_string(dstCaps);
+            qWarning() << "Линковка" << GST_ELEMENT_NAME(chain[i - 1]) << "->"
+                       << GST_ELEMENT_NAME(chain[i]) << "не удалась; src caps:"
+                       << (srcText ? srcText : "(нет)") << "; sink caps:" << dstText;
+            setError(QStringLiteral("Не согласовали формат: %1 → %2\nsrc: %3\nsink: %4")
                          .arg(QLatin1StringView(GST_ELEMENT_NAME(chain[i - 1])),
-                              QLatin1StringView(GST_ELEMENT_NAME(chain[i]))));
+                              QLatin1StringView(GST_ELEMENT_NAME(chain[i])),
+                              QString::fromUtf8(srcText ? srcText : "(нет)"),
+                              QString::fromUtf8(dstText)));
+            g_free(srcText);
+            g_free(dstText);
+            if (srcCaps)
+                gst_caps_unref(srcCaps);
+            gst_caps_unref(dstCaps);
+            if (srcPad)
+                gst_object_unref(srcPad);
+            // Настоящая причина могла уже лечь на bus (например MISSING_PLUGIN от
+            // webrtcbin) — шаблонные caps выше её не показывают, а teardown её выбросит.
+            if (GstBus *bus = gst_element_get_bus(pipeline_)) {
+                while (GstMessage *msg = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR)) {
+                    GError *err = nullptr;
+                    gst_message_parse_error(msg, &err, nullptr);
+                    if (err) {
+                        setError(error_ + QStringLiteral("\nGStreamer: %1")
+                                              .arg(QString::fromUtf8(err->message)));
+                        g_clear_error(&err);
+                    }
+                    gst_message_unref(msg);
+                }
+                gst_object_unref(bus);
+            }
             teardown();
             return;
         }
@@ -552,6 +741,33 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name, qui
         setError(QStringLiteral("Не удалось запустить пайплайн"));
         teardown();
         return;
+    }
+
+    if (serverEnabled_) {
+        // FEC (RED + ULPFEC) — встроенный механизм webrtcbin; включить до create-offer,
+        // чтобы RED/ULPFEC попали в SDP. Сервер пересылает их прозрачно.
+        GObject *transceiver = nullptr;
+        g_signal_emit_by_name(webrtc_, "get-transceiver", 0, &transceiver);
+        if (transceiver) {
+            g_object_set(transceiver,
+                         "fec-type", GST_WEBRTC_FEC_TYPE_ULP_RED,
+                         "fec-percentage", 25u,
+                         nullptr);
+            g_object_unref(transceiver);
+        }
+
+        signalingConnected_ = false;
+        signalingClosing_ = false;
+        negotiationRequested_ = false;
+        negotiationStarted_ = false;
+        remoteDescriptionSet_ = false;
+        pendingCandidates_.clear();
+
+        QUrl url(serverAddress_.trimmed());
+        if (url.scheme() != QLatin1StringView("ws") && url.scheme() != QLatin1StringView("wss"))
+            url = QUrl(QStringLiteral("ws://") + serverAddress_.trimmed());
+        qInfo() << "Сигналинг: подключаемся к" << url.toString();
+        signaling_->connectToServer(url);
     }
 
     setCurrentSource(name);
@@ -593,10 +809,9 @@ void VideoPipeline::pollX11Window()
 }
 #endif
 
-// Звенья кодека: приведение к системной памяти → encoder → parser → decoder.
-// Между encoder и decoder позже встанет транспорт (RTP через webrtcbin).
-// Отправитель выбирает кодировщик (авто или вручную), получатель декодирует тем, что есть.
-QVector<GstElement *> VideoPipeline::createCodecStages()
+// Звенья отправки: приведение к системной памяти → encoder → parser → rtppay.
+// Отправитель выбирает кодировщик (авто или вручную); декодировщик подбирается на приёме.
+QVector<GstElement *> VideoPipeline::createServerStages()
 {
     QVector<GstElement *> stages;
     const auto discard = [&stages] {
@@ -660,6 +875,38 @@ QVector<GstElement *> VideoPipeline::createCodecStages()
             return {};
         }
     }
+    // videoconvert фиксирует первый общий формат, и не для всех кодировщиков он
+    // рабочий: x265enc уходит в Y444 → main-444 (аппаратный декодер не примет),
+    // mfh265enc — в VUYA, который Media Foundation отвергает на SetInputType.
+    // Задаём вход явно; MF ещё требует чётных размеров — videoscale округляет.
+    const bool isMF = encoderName == QLatin1StringView("mfh264enc")
+                   || encoderName == QLatin1StringView("mfh265enc");
+    const bool isX26x = encoderName == QLatin1StringView("x264enc")
+                     || encoderName == QLatin1StringView("x265enc");
+    if (isMF || isX26x) {
+        if (isMF) {
+            GstElement *scale = gst_element_factory_make("videoscale", nullptr);
+            if (!scale) {
+                gst_object_unref(encoder);
+                discard();
+                setError(QStringLiteral("Не удалось создать videoscale"));
+                return {};
+            }
+            stages.append(scale);
+        }
+        GstElement *filter = gst_element_factory_make("capsfilter", nullptr);
+        if (!filter) {
+            gst_object_unref(encoder);
+            discard();
+            setError(QStringLiteral("Не удалось создать capsfilter"));
+            return {};
+        }
+        GstCaps *inputCaps = gst_caps_from_string(
+            isMF ? "video/x-raw,format=NV12" : "video/x-raw,format=I420");
+        g_object_set(filter, "caps", inputCaps, nullptr);
+        gst_caps_unref(inputCaps);
+        stages.append(filter);
+    }
     stages.append(encoder);
 
     const char *parserFactory = parserFor(entry->codec);
@@ -676,15 +923,17 @@ QVector<GstElement *> VideoPipeline::createCodecStages()
     }
     stages.append(parser);
 
-    QString decoderName;
-    GstElement *decoder = makeFirstAvailable(decodersFor(entry->codec), decoderName);
-    if (!decoder) {
+    GstElement *pay = gst_element_factory_make(payloaderFor(entry->codec), nullptr);
+    if (!pay) {
         discard();
-        setError(QStringLiteral("Нет доступного декодировщика %1")
-                     .arg(QLatin1StringView(codecLabel(entry->codec))));
+        setError(QStringLiteral("Не удалось создать %1")
+                     .arg(QLatin1StringView(payloaderFor(entry->codec))));
         return {};
     }
-    stages.append(decoder);
+    g_object_set(pay, "pt", 96u, nullptr);
+    if (entry->codec != Codec::AV1)
+        g_object_set(pay, "config-interval", -1, nullptr);
+    stages.append(pay);
 
     if (encoderName == QLatin1StringView("x264enc") || encoderName == QLatin1StringView("x265enc")) {
         gst_util_set_object_arg(G_OBJECT(encoder), "tune", "zerolatency");
@@ -694,9 +943,330 @@ QVector<GstElement *> VideoPipeline::createCodecStages()
         g_object_set(encoder, "bitrate", 4000000u, nullptr);
     }
 
-    setCodecChain(QStringLiteral("%1 · %2 → %3")
-                      .arg(QLatin1StringView(codecLabel(entry->codec)), encoderName, decoderName));
+    qInfo() << "Отправка: кодек" << codecLabel(entry->codec) << ", кодировщик" << encoderName;
+    setCodecChain(QStringLiteral("%1 · %2 → сервер")
+                      .arg(QLatin1StringView(codecLabel(entry->codec)), encoderName));
     return stages;
+}
+
+void VideoPipeline::connectSignaling()
+{
+    signaling_ = new SignalingClient(this);
+
+    connect(signaling_, &SignalingClient::connected, this, [this] {
+        qInfo() << "Сигналинг: соединён с" << serverAddress_;
+        signalingConnected_ = true;
+        createOfferIfReady();
+    });
+    connect(signaling_, &SignalingClient::disconnected, this, [this] {
+        qInfo() << "Сигналинг: соединение закрыто";
+        if (signalingClosing_) {
+            signalingClosing_ = false;
+            return;
+        }
+        if (active() && serverEnabled_) {
+            setError(QStringLiteral("Соединение с сервером закрыто"));
+            teardown();
+        }
+    });
+    connect(signaling_, &SignalingClient::errorOccurred, this, [this](const QString &message) {
+        if (signalingClosing_)
+            return;
+        setError(QStringLiteral("Сигналинг: %1").arg(message));
+        if (active())
+            teardown();
+    });
+    connect(signaling_, &SignalingClient::answerReceived, this,
+            [this](const QString &sdp) { handleAnswer(sdp); });
+    connect(signaling_, &SignalingClient::candidateReceived, this,
+            [this](const QString &candidate, const QString &, uint mlineIndex) {
+        handleRemoteCandidate(candidate, mlineIndex);
+    });
+}
+
+void VideoPipeline::createOfferIfReady()
+{
+    if (!webrtc_ || negotiationStarted_ || !negotiationRequested_ || !signalingConnected_)
+        return;
+    negotiationStarted_ = true;
+
+    auto *ctx = new OfferCtx{ this, GST_ELEMENT(gst_object_ref(webrtc_)) };
+    GstPromise *promise = gst_promise_new_with_change_func(onOfferCreated, ctx, nullptr);
+    g_signal_emit_by_name(webrtc_, "create-offer", nullptr, promise);
+}
+
+void VideoPipeline::onNegotiationNeeded(GstElement *, gpointer userData)
+{
+    auto *self = static_cast<VideoPipeline *>(userData);
+    QMetaObject::invokeMethod(self, [self] {
+        self->negotiationRequested_ = true;
+        self->createOfferIfReady();
+    }, Qt::QueuedConnection);
+}
+
+void VideoPipeline::onIceCandidate(GstElement *, guint mlineIndex, gchar *candidate,
+                                   gpointer userData)
+{
+    auto *self = static_cast<VideoPipeline *>(userData);
+    const QString text = QString::fromUtf8(candidate);
+    // libjuice на сервере хранит не более 30 удалённых кандидатов, и TCP-кандидаты
+    // тоже занимают слоты, хотя сервер их не использует. Не отправляем их вовсе.
+    const auto fields = QStringView(text).split(u' ');
+    if (fields.size() > 2 && fields[2].compare(QStringView(u"tcp"), Qt::CaseInsensitive) == 0)
+        return;
+    QMetaObject::invokeMethod(self, [self, mlineIndex, text] {
+        if (self->signaling_ && self->signalingConnected_)
+            self->signaling_->sendCandidate(text, mlineIndex);
+    }, Qt::QueuedConnection);
+}
+
+void VideoPipeline::onPadAdded(GstElement *, GstPad *pad, gpointer userData)
+{
+    // pad-added приходит и на request-sink пад (sink_%u), созданный при линковке
+    // отправителя с webrtcbin. Приёмный тракт строится только по src-падам.
+    if (GST_PAD_DIRECTION(pad) != GST_PAD_SRC)
+        return;
+    auto *self = static_cast<VideoPipeline *>(userData);
+    gst_object_ref(pad);
+    // Эхо-сервер возвращает RTP почти мгновенно. Пока main-thread строит приёмный тракт,
+    // первый буфер иначе уходит в нелинкованный pad: NOT_LINKED поднимается до nicesrc
+    // и basesrc постит фатальный "Internal data stream error". Блокирующая probe держит
+    // буфер до линковки (снимается в buildReceiveChain/teardown).
+    if (self->receiveProbeId_ == 0) {
+        self->receiveProbePad_ = pad;
+        self->receiveProbeId_ =
+            gst_pad_add_probe(pad,
+                              static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BLOCK |
+                                                           GST_PAD_PROBE_TYPE_BUFFER),
+                              onReceiveBlockProbe, nullptr, nullptr);
+    }
+    QMetaObject::invokeMethod(self, [self, pad] { self->handleWebrtcPad(pad); },
+                            Qt::QueuedConnection);
+}
+
+void VideoPipeline::onOfferCreated(GstPromise *promise, gpointer userData)
+{
+    auto *ctx = static_cast<OfferCtx *>(userData);
+    GstWebRTCSessionDescription *offer = nullptr;
+    if (const GstStructure *reply = gst_promise_get_reply(promise))
+        gst_structure_get(reply, "offer", GST_TYPE_WEBRTC_SESSION_DESCRIPTION, &offer, nullptr);
+    gst_promise_unref(promise);
+
+    if (offer) {
+        g_signal_emit_by_name(ctx->webrtc, "set-local-description", offer, nullptr);
+        const QString sdp = QString::fromUtf8(gst_sdp_message_as_text(offer->sdp));
+        gst_webrtc_session_description_free(offer);
+
+        VideoPipeline *self = ctx->pipeline;
+        QMetaObject::invokeMethod(self, [self, sdp] {
+            if (self->signaling_ && self->webrtc_) {
+                qInfo() << "Сигналинг: offer отправлен";
+                self->signaling_->sendOffer(sdp);
+            }
+        }, Qt::QueuedConnection);
+    }
+
+    gst_object_unref(ctx->webrtc);
+    delete ctx;
+}
+
+void VideoPipeline::handleAnswer(const QString &sdp)
+{
+    if (!webrtc_)
+        return;
+    qInfo() << "Сигналинг: answer получен";
+
+    GstSDPMessage *message = nullptr;
+    if (gst_sdp_message_new_from_text(sdp.toUtf8().constData(), &message) != GST_SDP_OK ||
+        !message) {
+        setError(QStringLiteral("Некорректный SDP answer"));
+        return;
+    }
+    GstWebRTCSessionDescription *answer =
+        gst_webrtc_session_description_new(GST_WEBRTC_SDP_TYPE_ANSWER, message);
+    g_signal_emit_by_name(webrtc_, "set-remote-description", answer, nullptr);
+    gst_webrtc_session_description_free(answer);
+
+    remoteDescriptionSet_ = true;
+    for (const auto &[mlineIndex, candidate] : pendingCandidates_)
+        g_signal_emit_by_name(webrtc_, "add-ice-candidate", mlineIndex,
+                              candidate.toUtf8().constData());
+    pendingCandidates_.clear();
+}
+
+void VideoPipeline::handleRemoteCandidate(const QString &candidate, uint mlineIndex)
+{
+    if (!webrtc_)
+        return;
+    if (!remoteDescriptionSet_) {
+        pendingCandidates_.append({ mlineIndex, candidate });
+        return;
+    }
+    g_signal_emit_by_name(webrtc_, "add-ice-candidate", mlineIndex,
+                          candidate.toUtf8().constData());
+}
+
+void VideoPipeline::handleWebrtcPad(GstPad *pad)
+{
+    if (!pipeline_ || !webrtc_) {
+        gst_object_unref(pad);
+        return;
+    }
+    GstCaps *caps = gst_pad_get_current_caps(pad);
+    gchar *capsText = caps ? gst_caps_to_string(caps) : nullptr;
+    qInfo() << "Приём: pad-added, caps:" << (capsText ? capsText : "(ещё нет)");
+    g_free(capsText);
+    if (caps)
+        gst_caps_unref(caps);
+    if (buildReceiveChain(pad)) {
+        gst_object_unref(pad);
+        return;
+    }
+    if (pendingPad_) { // второй видеотрек в эхо-режиме не ожидается
+        gst_object_unref(pad);
+        return;
+    }
+    // Caps ещё не готовы (encoding-name появится позже) — ждём notify::caps.
+    pendingPad_ = pad;
+    g_signal_connect(pad, "notify::caps", G_CALLBACK(onPadCapsReady), this);
+}
+
+void VideoPipeline::onPadCapsReady(GstPad *pad, GParamSpec *, gpointer userData)
+{
+    auto *self = static_cast<VideoPipeline *>(userData);
+    g_signal_handlers_disconnect_by_func(pad, reinterpret_cast<gpointer>(onPadCapsReady),
+                                         userData);
+    // notify::caps приходит из потокового потока webrtcbin. Строить приёмный тракт и
+    // тем более teardown (QTimer, QWebSocket, set_state(NULL)) можно только в потоке
+    // пайплайна: иначе Qt-объекты трогаются из чужого потока, а смена состояния
+    // дедлочится с главным потоком на блокировках bin.
+    gst_object_ref(pad);
+    QMetaObject::invokeMethod(self, [self, pad] {
+        if (self->pendingPad_ == pad && self->pipeline_ && self->webrtc_) {
+            if (self->buildReceiveChain(pad)) {
+                // Неудачная линковка внутри buildReceiveChain зовёт teardown,
+                // который сам освобождает pendingPad_.
+                if (self->pendingPad_ == pad) {
+                    self->pendingPad_ = nullptr;
+                    gst_object_unref(pad);
+                }
+            } else {
+                g_signal_connect(pad, "notify::caps", G_CALLBACK(onPadCapsReady), self);
+            }
+        }
+        gst_object_unref(pad);
+    }, Qt::QueuedConnection);
+}
+
+// Блокирующая probe: держит буфер на приёмном pad, пока main-thread не слинкует тракт.
+// GST_PAD_PROBE_OK для BLOCK-probe оставляет pad заблокированным до снятия probe.
+GstPadProbeReturn VideoPipeline::onReceiveBlockProbe(GstPad *, GstPadProbeInfo *, gpointer)
+{
+    return GST_PAD_PROBE_OK;
+}
+
+void VideoPipeline::clearReceiveProbe()
+{
+    if (receiveProbeId_ != 0 && receiveProbePad_)
+        gst_pad_remove_probe(receiveProbePad_, receiveProbeId_);
+    receiveProbeId_ = 0;
+    receiveProbePad_ = nullptr;
+}
+
+// Приём: webrtcbin → depay → parser → decoder → queue → QML-приёмник.
+// RED/ULPFEC webrtcbin распаковывает внутри себя, наружу выходит первичный поток.
+bool VideoPipeline::buildReceiveChain(GstPad *pad)
+{
+    GstCaps *caps = gst_pad_get_current_caps(pad);
+    if (!caps)
+        caps = gst_pad_query_caps(pad, nullptr);
+    if (!caps || gst_caps_is_empty(caps) || gst_caps_is_any(caps)) {
+        if (caps)
+            gst_caps_unref(caps);
+        return false;
+    }
+    const GstStructure *structure = gst_caps_get_structure(caps, 0);
+    const gchar *encoding = gst_structure_get_string(structure, "encoding-name");
+    if (!encoding) {
+        gst_caps_unref(caps);
+        return false;
+    }
+    Codec codec = Codec::H264;
+    if (!codecFromEncodingName(encoding, codec)) {
+        setError(QStringLiteral("Неподдерживаемый кодек: %1").arg(QString::fromUtf8(encoding)));
+        gst_caps_unref(caps);
+        clearReceiveProbe();
+        return true;
+    }
+    gst_caps_unref(caps);
+
+    GstElement *depay = gst_element_factory_make(depayloadersFor(codec), nullptr);
+    GstElement *parser = gst_element_factory_make(parserFor(codec), nullptr);
+    QString decoderName;
+    GstElement *decoder = makeFirstAvailable(decodersFor(codec), decoderName);
+    GstElement *queue = createLeakyQueue();
+    GstElement *output = createOutput();
+    if (!depay || !parser || !decoder || !queue || !output) {
+        const auto unref = [](GstElement *element) {
+            if (element)
+                gst_object_unref(element);
+        };
+        unref(depay);
+        unref(parser);
+        unref(decoder);
+        unref(queue);
+        unref(output);
+        if (error_.isEmpty())
+            setError(QStringLiteral("Не удалось создать приёмный тракт %1")
+                         .arg(QLatin1StringView(codecLabel(codec))));
+        clearReceiveProbe();
+        return true;
+    }
+
+    qInfo() << "Приём: кодек" << codecLabel(codec) << ", декодер" << decoderName;
+
+    GstElement *chain[] = { depay, parser, decoder, queue, output };
+    for (GstElement *element : chain)
+        gst_bin_add(GST_BIN(pipeline_), element);
+
+    int failedLink = 0;
+    for (int i = 1; i < 5 && failedLink == 0; ++i) {
+        if (!gst_element_link(chain[i - 1], chain[i]))
+            failedLink = i;
+    }
+
+    GstPad *sinkPad = gst_element_get_static_pad(depay, "sink");
+    const GstPadLinkReturn padLinked = gst_pad_link(pad, sinkPad);
+    gst_object_unref(sinkPad);
+
+    if (failedLink != 0 || padLinked != GST_PAD_LINK_OK) {
+        GstCaps *padCaps = gst_pad_get_current_caps(pad);
+        gchar *capsText = padCaps ? gst_caps_to_string(padCaps) : nullptr;
+        const QString where =
+            failedLink != 0
+                ? QStringLiteral("%1 → %2")
+                      .arg(QLatin1StringView(GST_ELEMENT_NAME(chain[failedLink - 1])),
+                           QLatin1StringView(GST_ELEMENT_NAME(chain[failedLink])))
+                : QStringLiteral("webrtcbin → %1 (код %2)")
+                      .arg(QLatin1StringView(GST_ELEMENT_NAME(depay)))
+                      .arg(static_cast<int>(padLinked));
+        setError(QStringLiteral("Не согласовали приёмный тракт: %1; caps пада: %2")
+                     .arg(where, QString::fromUtf8(capsText ? capsText : "(нет)")));
+        g_free(capsText);
+        if (padCaps)
+            gst_caps_unref(padCaps);
+        teardown();
+        return true;
+    }
+
+    for (GstElement *element : chain)
+        gst_element_sync_state_with_parent(element);
+
+    // Тракт слинкован и в PLAYING — снимаем блокировку, первый буфер идёт в depay.
+    clearReceiveProbe();
+
+    setCodecChain(codecChain_ + QStringLiteral(" → %1").arg(decoderName));
+    return true;
 }
 
 void VideoPipeline::stop()
@@ -729,6 +1299,26 @@ void VideoPipeline::teardown()
     }
 #endif
 
+    if (signaling_) {
+        signalingClosing_ = true;
+        signaling_->disconnectFromServer();
+    }
+    // Снять блокировку до set_state(NULL): заблокированный потоковый поток иначе
+    // не даст пайплайну остановиться.
+    clearReceiveProbe();
+    if (pendingPad_) {
+        g_signal_handlers_disconnect_by_func(pendingPad_,
+                                             reinterpret_cast<gpointer>(onPadCapsReady), this);
+        gst_object_unref(pendingPad_);
+        pendingPad_ = nullptr;
+    }
+    webrtc_ = nullptr;
+    signalingConnected_ = false;
+    negotiationRequested_ = false;
+    negotiationStarted_ = false;
+    remoteDescriptionSet_ = false;
+    pendingCandidates_.clear();
+
     if (!pipeline_)
         return;
 
@@ -753,6 +1343,11 @@ void VideoPipeline::pollBus()
             GError *error = nullptr;
             gchar *debug = nullptr;
             gst_message_parse_error(message, &error, &debug);
+            // debug содержит элемент и причину (например "streaming stopped, reason
+            // not-negotiated (-4)") — без неё generic "Internal data stream error" не диагностировать.
+            qWarning() << "GStreamer ERROR от" << GST_MESSAGE_SRC_NAME(message) << ":"
+                       << (error ? error->message : "неизвестная ошибка")
+                       << "| debug:" << (debug ? debug : "(нет)");
             setError(QString::fromUtf8(error ? error->message : "неизвестная ошибка"));
             g_clear_error(&error);
             g_free(debug);

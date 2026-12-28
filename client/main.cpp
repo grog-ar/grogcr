@@ -8,11 +8,25 @@
 
 #include <gst/gst.h>
 
+#ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #include "VideoPipeline.h"
 #include "VideoSourceModel.h"
 
 int main(int argc, char *argv[])
 {
+#ifdef Q_OS_WIN
+    // Логи (qInfo, GStreamer) идут в UTF-8; без этого консоль Windows показывает мохибейк.
+    SetConsoleOutputCP(CP_UTF8);
+#endif
     QGuiApplication app(argc, argv);
     gst_init(&argc, &argv);
 

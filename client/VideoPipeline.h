@@ -18,6 +18,7 @@
 class QProcess;
 #endif
 
+class SignalingClient;
 class VideoSourceModel;
 
 class VideoPipeline : public QObject
@@ -29,7 +30,8 @@ class VideoPipeline : public QObject
     Q_PROPERTY(bool active READ active NOTIFY activeChanged)
     Q_PROPERTY(bool pending READ pending NOTIFY pendingChanged)
     Q_PROPERTY(QString pendingMessage READ pendingMessage NOTIFY pendingMessageChanged)
-    Q_PROPERTY(bool codecEnabled READ codecEnabled WRITE setCodecEnabled NOTIFY codecEnabledChanged)
+    Q_PROPERTY(bool serverEnabled READ serverEnabled WRITE setServerEnabled NOTIFY serverEnabledChanged)
+    Q_PROPERTY(QString serverAddress READ serverAddress WRITE setServerAddress NOTIFY serverAddressChanged)
     Q_PROPERTY(QString codecChain READ codecChain NOTIFY codecChainChanged)
     Q_PROPERTY(QString encoderChoice READ encoderChoice WRITE setEncoderChoice NOTIFY encoderChoiceChanged)
     Q_PROPERTY(QVariantList encoderOptions READ encoderOptions CONSTANT)
@@ -46,11 +48,13 @@ public:
     bool active() const { return pipeline_ != nullptr; }
     bool pending() const { return pending_; }
     QString pendingMessage() const { return pendingMessage_; }
-    bool codecEnabled() const { return codecEnabled_; }
+    bool serverEnabled() const { return serverEnabled_; }
+    QString serverAddress() const { return serverAddress_; }
     QString codecChain() const { return codecChain_; }
     QString encoderChoice() const { return encoderChoice_; }
     QVariantList encoderOptions() const { return encoderOptions_; }
     void setEncoderChoice(const QString &value);
+    void setServerAddress(const QString &value);
 
     Q_INVOKABLE void select(int row);
     Q_INVOKABLE void stop();
@@ -62,7 +66,8 @@ signals:
     void activeChanged();
     void pendingChanged();
     void pendingMessageChanged();
-    void codecEnabledChanged();
+    void serverEnabledChanged();
+    void serverAddressChanged();
     void codecChainChanged();
     void encoderChoiceChanged();
 
@@ -72,11 +77,20 @@ private:
     void setError(const QString &text);
     void setCurrentSource(const QString &text);
     void setPending(bool value);
-    void setCodecEnabled(bool value);
+    void setServerEnabled(bool value);
     void setCodecChain(const QString &text);
     void setPendingMessage(const QString &text);
     void startWithSource(GstElement *source, const QString &name, quint32 x11Window = 0);
-    QVector<GstElement *> createCodecStages();
+    GstElement *createOutput();
+    GstElement *createLeakyQueue();
+    QVector<GstElement *> createServerStages();
+    void connectSignaling();
+    void createOfferIfReady();
+    void handleAnswer(const QString &sdp);
+    void handleRemoteCandidate(const QString &candidate, uint mlineIndex);
+    void handleWebrtcPad(GstPad *pad);
+    bool buildReceiveChain(GstPad *pad);
+    void clearReceiveProbe();
 
 #ifdef Q_OS_WIN
     void startWgcWindow(quint64 hwnd, const QString &name);
@@ -90,6 +104,15 @@ private:
     void applyX11Crop(const QRect &geometry);
 #endif
 
+    static void onNegotiationNeeded(GstElement *webrtc, gpointer userData);
+    static void onIceCandidate(GstElement *webrtc, guint mlineIndex, gchar *candidate,
+                               gpointer userData);
+    static void onPadAdded(GstElement *webrtc, GstPad *pad, gpointer userData);
+    static void onPadCapsReady(GstPad *pad, GParamSpec *spec, gpointer userData);
+    static GstPadProbeReturn onReceiveBlockProbe(GstPad *pad, GstPadProbeInfo *info,
+                                                 gpointer userData);
+    static void onOfferCreated(GstPromise *promise, gpointer userData);
+
     VideoSourceModel *sources_ = nullptr;
     QPointer<QQuickItem> videoItem_;
     GstElement *pipeline_ = nullptr;
@@ -100,10 +123,23 @@ private:
     QString pendingMessage_;
     QString pendingSourceName_;
     QString encoderChoice_ = QStringLiteral("auto");
+    QString serverAddress_ = QStringLiteral("ws://spiel.crabdance.com:8000");
     QVariantList encoderOptions_;
     bool pending_ = false;
-    bool codecEnabled_ = false;
+    bool serverEnabled_ = false;
     int currentRow_ = -1;
+
+    SignalingClient *signaling_ = nullptr;
+    GstElement *webrtc_ = nullptr;
+    GstPad *pendingPad_ = nullptr;
+    GstPad *receiveProbePad_ = nullptr;
+    gulong receiveProbeId_ = 0;
+    bool signalingConnected_ = false;
+    bool signalingClosing_ = false;
+    bool negotiationRequested_ = false;
+    bool negotiationStarted_ = false;
+    bool remoteDescriptionSet_ = false;
+    QVector<QPair<uint, QString>> pendingCandidates_;
 
 #ifdef GROGAR_HAVE_PORTAL
     ScreenCastPortal *portal_ = nullptr;
