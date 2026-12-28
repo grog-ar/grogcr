@@ -3,12 +3,19 @@
 #include <QObject>
 #include <QPointer>
 #include <QQuickItem>
+#include <QRect>
+#include <QSize>
 #include <QTimer>
+#include <QVariantList>
 #include <QVector>
 #include <gst/gst.h>
 
 #ifdef GROGAR_HAVE_PORTAL
 #include "ScreenCastPortal.h"
+#endif
+
+#ifdef Q_OS_WIN
+class QProcess;
 #endif
 
 class VideoSourceModel;
@@ -21,8 +28,11 @@ class VideoPipeline : public QObject
     Q_PROPERTY(QString error READ error NOTIFY errorChanged)
     Q_PROPERTY(bool active READ active NOTIFY activeChanged)
     Q_PROPERTY(bool pending READ pending NOTIFY pendingChanged)
+    Q_PROPERTY(QString pendingMessage READ pendingMessage NOTIFY pendingMessageChanged)
     Q_PROPERTY(bool codecEnabled READ codecEnabled WRITE setCodecEnabled NOTIFY codecEnabledChanged)
     Q_PROPERTY(QString codecChain READ codecChain NOTIFY codecChainChanged)
+    Q_PROPERTY(QString encoderChoice READ encoderChoice WRITE setEncoderChoice NOTIFY encoderChoiceChanged)
+    Q_PROPERTY(QVariantList encoderOptions READ encoderOptions CONSTANT)
 
 public:
     explicit VideoPipeline(VideoSourceModel *sources, QObject *parent = nullptr);
@@ -35,8 +45,12 @@ public:
     QString error() const { return error_; }
     bool active() const { return pipeline_ != nullptr; }
     bool pending() const { return pending_; }
+    QString pendingMessage() const { return pendingMessage_; }
     bool codecEnabled() const { return codecEnabled_; }
     QString codecChain() const { return codecChain_; }
+    QString encoderChoice() const { return encoderChoice_; }
+    QVariantList encoderOptions() const { return encoderOptions_; }
+    void setEncoderChoice(const QString &value);
 
     Q_INVOKABLE void select(int row);
     Q_INVOKABLE void stop();
@@ -47,8 +61,10 @@ signals:
     void errorChanged();
     void activeChanged();
     void pendingChanged();
+    void pendingMessageChanged();
     void codecEnabledChanged();
     void codecChainChanged();
+    void encoderChoiceChanged();
 
 private:
     void teardown();
@@ -58,8 +74,21 @@ private:
     void setPending(bool value);
     void setCodecEnabled(bool value);
     void setCodecChain(const QString &text);
-    void startWithSource(GstElement *source, const QString &name);
+    void setPendingMessage(const QString &text);
+    void startWithSource(GstElement *source, const QString &name, quint32 x11Window = 0);
     QVector<GstElement *> createCodecStages();
+
+#ifdef Q_OS_WIN
+    void startWgcWindow(quint64 hwnd, const QString &name);
+    void onWgcReady();
+    void stopWgcHelper();
+    void pollWgcWindow();
+#endif
+
+#ifdef GROGAR_HAVE_X11
+    void pollX11Window();
+    void applyX11Crop(const QRect &geometry);
+#endif
 
     VideoSourceModel *sources_ = nullptr;
     QPointer<QQuickItem> videoItem_;
@@ -68,13 +97,35 @@ private:
     QString currentSource_;
     QString error_;
     QString codecChain_;
+    QString pendingMessage_;
+    QString pendingSourceName_;
+    QString encoderChoice_ = QStringLiteral("auto");
+    QVariantList encoderOptions_;
     bool pending_ = false;
     bool codecEnabled_ = false;
     int currentRow_ = -1;
 
 #ifdef GROGAR_HAVE_PORTAL
     ScreenCastPortal *portal_ = nullptr;
-    QString pendingSourceName_;
+    quint32 pendingPortalTypes_ = 0;
     int portalFd_ = -1;
+#endif
+
+#ifdef Q_OS_WIN
+    QProcess *wgcProcess_ = nullptr;
+    QString wgcPipeName_;
+    QString wgcStderr_;
+    QTimer wgcWindowTimer_;
+    quint64 wgcHwnd_ = 0;
+    int wgcCounter_ = 0;
+#endif
+
+#ifdef GROGAR_HAVE_X11
+    QTimer x11Timer_;
+    quint32 x11WindowId_ = 0;
+    // Принадлежит bin пайплайна, отдельного unref не требует.
+    GstElement *x11Crop_ = nullptr;
+    QRect x11Geometry_;
+    QSize x11RootSize_;
 #endif
 };

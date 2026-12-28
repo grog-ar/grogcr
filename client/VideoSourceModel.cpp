@@ -4,6 +4,14 @@
 #include <QHash>
 #include <QScreen>
 
+#ifdef GROGAR_HAVE_PORTAL
+#include "ScreenCastPortal.h"
+#endif
+
+#ifdef GROGAR_HAVE_X11
+#include "X11Capture.h"
+#endif
+
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -12,6 +20,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dwmapi.h>
+#include <string>
 #endif
 
 namespace {
@@ -35,6 +45,53 @@ BOOL CALLBACK appendMonitor(HMONITOR monitor, HDC, LPRECT, LPARAM user)
                           QSize(info.rcMonitor.right - info.rcMonitor.left,
                                 info.rcMonitor.bottom - info.rcMonitor.top) });
     }
+    return TRUE;
+}
+
+struct WindowRecord
+{
+    quint64 handle = 0;
+    QString title;
+};
+
+BOOL CALLBACK appendWindow(HWND window, LPARAM user)
+{
+    auto *records = reinterpret_cast<QVector<WindowRecord> *>(user);
+
+    if (!IsWindowVisible(window))
+        return TRUE;
+
+    wchar_t className[64]{};
+    GetClassNameW(window, className, 64);
+    if (wcscmp(className, L"Progman") == 0 || wcscmp(className, L"WorkerW") == 0
+        || wcscmp(className, L"Shell_TrayWnd") == 0)
+        return TRUE;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid == GetCurrentProcessId())
+        return TRUE;
+
+    if (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)
+        return TRUE;
+
+    // Приостановленные UWP-окна невидимы, но EnumWindows их отдаёт: без фильтра
+    // в списке были бы пункты, захват которых даёт чёрный кадр.
+    DWORD cloaked = 0;
+    DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    if (cloaked != 0)
+        return TRUE;
+
+    const int length = GetWindowTextLengthW(window);
+    if (length <= 0)
+        return TRUE;
+    std::wstring buffer(static_cast<size_t>(length) + 1, L'\0');
+    const int copied = GetWindowTextW(window, buffer.data(), length + 1);
+    const QString title = QString::fromWCharArray(buffer.data(), copied);
+    if (title.isEmpty())
+        return TRUE;
+
+    records->append({ reinterpret_cast<quint64>(window), title });
     return TRUE;
 }
 #endif
@@ -170,14 +227,65 @@ void VideoSourceModel::refresh()
                          .arg(record.size.height());
         entries_.append(entry);
     }
+
+    QVector<WindowRecord> windows;
+    EnumWindows(appendWindow, reinterpret_cast<LPARAM>(&windows));
+    for (const WindowRecord &record : windows) {
+        Entry entry;
+        entry.kind = QStringLiteral("окно");
+        entry.windowHandle = record.handle;
+        entry.name = record.title;
+        entries_.append(entry);
+    }
+#endif
+
+#ifdef GROGAR_HAVE_X11
+    // X11-сессия без портала (XFCE и т.п.): экраны и окна захватываются ximagesrc.
+    if (QGuiApplication::platformName() == QLatin1StringView("xcb")) {
+        int ordinal = 0;
+        const auto screens = QGuiApplication::screens();
+        for (QScreen *screen : screens) {
+            // ximagesrc работает в пикселях X-сервера, Qt отдаёт геометрию
+            // в device-independent pixels — возвращаем нативный масштаб.
+            const qreal dpr = screen->devicePixelRatio();
+            const QRect geom(screen->geometry().topLeft() * dpr,
+                             screen->geometry().size() * dpr);
+            Entry entry;
+            entry.kind = QStringLiteral("экран");
+            entry.x11Region = geom;
+            entry.name = QStringLiteral("Экран %1 (X11) — %2×%3")
+                             .arg(++ordinal)
+                             .arg(geom.width())
+                             .arg(geom.height());
+            entries_.append(entry);
+        }
+
+        const auto windows = X11Capture::windows();
+        for (const X11WindowInfo &window : windows) {
+            Entry entry;
+            entry.kind = QStringLiteral("окно X11");
+            entry.name = window.name;
+            entry.x11WindowId = window.id;
+            entry.x11Region = window.geometry;
+            entries_.append(entry);
+        }
+    }
 #endif
 
 #ifdef GROGAR_HAVE_PORTAL
-    Entry portalEntry;
-    portalEntry.name = QStringLiteral("Экран или окно (системный диалог)");
-    portalEntry.kind = QStringLiteral("экран");
-    portalEntry.portalScreen = true;
-    entries_.append(portalEntry);
+    if (QGuiApplication::platformName() != QLatin1StringView("xcb")) {
+        Entry screenEntry;
+        screenEntry.name = QStringLiteral("Экран (системный диалог)");
+        screenEntry.kind = QStringLiteral("экран");
+        screenEntry.portalTypes = ScreenCastPortal::Monitor;
+        entries_.append(screenEntry);
+
+        Entry windowEntry;
+        windowEntry.name = QStringLiteral("Окно (системный диалог)");
+        windowEntry.kind = QStringLiteral("окно");
+        windowEntry.portalTypes = ScreenCastPortal::Window;
+        entries_.append(windowEntry);
+    }
 #endif
 
     endResetModel();
@@ -190,11 +298,25 @@ QString VideoSourceModel::nameAt(int row) const
     return entries_[row].name;
 }
 
-bool VideoSourceModel::isPortalScreen(int row) const
+quint32 VideoSourceModel::portalTypes(int row) const
 {
     if (row < 0 || row >= entries_.size())
-        return false;
-    return entries_[row].portalScreen;
+        return 0;
+    return entries_[row].portalTypes;
+}
+
+quint32 VideoSourceModel::x11WindowAt(int row) const
+{
+    if (row < 0 || row >= entries_.size())
+        return 0;
+    return entries_[row].x11WindowId;
+}
+
+quint64 VideoSourceModel::windowHandleAt(int row) const
+{
+    if (row < 0 || row >= entries_.size())
+        return 0;
+    return entries_[row].windowHandle;
 }
 
 GstElement *VideoSourceModel::createElement(int row) const
@@ -216,6 +338,27 @@ GstElement *VideoSourceModel::createElement(int row) const
         }
         return source;
     }
+
+#ifdef GROGAR_HAVE_X11
+    if (entry.x11WindowId != 0) {
+        // Окно вырезается из полного кадра через videocrop в VideoPipeline:
+        // ximagesrc не пересогласовывает caps при смене региона на лету.
+        return gst_element_factory_make("ximagesrc", nullptr);
+    }
+    if (entry.x11Region.isValid()) {
+        GstElement *source = gst_element_factory_make("ximagesrc", nullptr);
+        if (source) {
+            const QRect &region = entry.x11Region;
+            g_object_set(source,
+                         "startx", region.x(),
+                         "starty", region.y(),
+                         "endx", region.right(),
+                         "endy", region.bottom(),
+                         nullptr);
+        }
+        return source;
+    }
+#endif
 
     return nullptr;
 }

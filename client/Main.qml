@@ -35,7 +35,7 @@ ApplicationWindow {
                 text: videoPipeline.error.length > 0
                       ? videoPipeline.error
                       : videoPipeline.pending
-                        ? "Выберите источник в системном диалоге…"
+                        ? videoPipeline.pendingMessage
                         : "Источник не выбран"
                 color: "#8a8f98"
                 font.pixelSize: 16
@@ -57,6 +57,16 @@ ApplicationWindow {
                 text: "Через кодек"
                 checked: videoPipeline.codecEnabled
                 onToggled: videoPipeline.codecEnabled = checked
+            }
+
+            ComboBox {
+                Layout.preferredWidth: 250
+                enabled: videoPipeline.codecEnabled
+                model: videoPipeline.encoderOptions
+                textRole: "label"
+                valueRole: "id"
+                currentIndex: indexOfValue(videoPipeline.encoderChoice)
+                onActivated: videoPipeline.encoderChoice = currentValue
             }
 
             Label {

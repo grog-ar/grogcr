@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       qt6-shadertools-dev qt6-websockets-dev \
       libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
       libgstreamer-plugins-bad1.0-dev \
+      libxcb1-dev \
  && rm -rf /var/lib/apt/lists/*
 
 # Debian кладёт рантайм compiler-rt в lib/linux с суффиксом -x86_64, а clang ищет

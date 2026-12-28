@@ -4,8 +4,9 @@ Self-hosted мессенджер с голосом и видеотрансляц
 
 > **Статус: ранний прототип.** Клиент захватывает камеру и экран и показывает их в QML-окне
 > с переключением источника; перед показом можно включить локальную петлю «кодирование →
-> декодирование». Сервер — заглушка. Сетевого тракта (RTP, сигналинг) ещё нет: ниже описан
-> целевой дизайн, а не работающая функциональность.
+> декодирование» (H.264 / HEVC / AV1, кодировщик выбирается автоматически или вручную).
+> Сервер — заглушка. Сетевого тракта (RTP, сигналинг) ещё нет: ниже описан целевой дизайн,
+> а не работающая функциональность.
 
 ## Зачем
 
@@ -128,17 +129,19 @@ buffer, оценку полосы и логику форвардинга — э�
 Захват монитора на Windows остаётся в памяти D3D11 до самого рендера — копии через CPU нет.
 Камера отдаёт системную память, загрузка на GPU выполняется приёмником.
 
-На Linux список источников содержит пункт «Экран или окно (системный диалог)": выбор монитора
-или окна делает сам портал. GStreamer 1.26 с порталом не работает, поэтому `ScreenCastPortal`
-сам проводит сессию `CreateSession → SelectSources → Start → OpenPipeWireRemote` через QtDBus
-и отдаёт `pipewiresrc` node-id и дескриптор PipeWire. Сессия закрывается при остановке захвата.
+На Linux список источников содержит пункты «Экран (системный диалог)» и «Окно (системный
+диалог)»: выбор монитора или окна делает сам портал, а пункт задаёт маску типов
+`SelectSources` (1 — только мониторы, 2 — только окна). GStreamer 1.26 с порталом не работает,
+поэтому `ScreenCastPortal` сам проводит сессию `CreateSession → SelectSources → Start →
+OpenPipeWireRemote` через QtDBus и отдаёт `pipewiresrc` node-id и дескриптор PipeWire.
+Сессия закрывается при остановке захвата.
 
 ### Петля кодека (encode → decode)
 
 Флажок «Через кодек» включает второй вариант пайплайна:
 
 ```
-источник → [d3d11download] → videoconvert → encoder → h264parse → decoder
+источник → [d3d11download] → videoconvert → encoder → parser → decoder
          → queue(leaky=downstream, 3 буфера) → QML-приёмник
 ```
 
@@ -147,18 +150,32 @@ buffer, оценку полосы и логику форвардинга — э�
 источника на Linux портал заново спрашивает, что захватывать.
 
 Смысл петли — место под транспорт: между `encoder` и `decoder` позже встанут отправка и
-получение пакетов (`webrtcbin`). Отсюда `config-interval=-1` у `h264parse`: SPS/PPS идут
-перед каждым ключевым кадром, чтобы получатель мог начать декодирование с любого IDR.
+получение пакетов (`webrtcbin`). Отсюда `config-interval=-1` у `h264parse`/`h265parse`:
+SPS/PPS (для HEVC ещё и VPS) идут перед каждым ключевым кадром, чтобы получатель мог начать
+декодирование с любого IDR. Для AV1 используется `av1parse`.
 
-Кодек — H.264. Берётся первый элемент, который создался и перешёл в READY: аппаратные
-элементы регистрируются только при наличии драйвера, поэтому порядок задаёт предпочтение.
+Отправитель выбирает кодировщик, получатель декодирует тем, что есть: сначала аппаратный
+декодировщик, при отсутствии — программный. По умолчанию кодировщик выбирается автоматически,
+порядок предпочтения: **аппаратные AV1 → аппаратные HEVC → аппаратные H.264 → программный
+H.264**. Программные HEVC (`x265enc`) и AV1 (`svtav1enc`) в автовыбор не входят — слишком
+тяжёлые для живого тракта, — но доступны вручную. Выпадающий список рядом с флажком позволяет
+выбрать конкретный элемент; по умолчанию стоит «Авто — лучший аппаратный». В списке только
+элементы, которые создались и перешли в READY: аппаратные регистрируются только при наличии
+драйвера, поэтому порядок задаёт предпочтение.
 
-| | Кодировщики (аппаратные → программные) | Декодировщики |
-|---|---|---|
-| Windows | `nvd3d11h264enc`, `nvautogpuh264enc`, `mfh264enc`, `qsvh264enc`, `amfh264enc`, `x264enc`, `openh264enc` | `d3d11h264dec`, `qsvh264dec`, `avdec_h264`, `openh264dec` |
-| Linux | `vah264enc`, `nvautogpuh264enc`, `nvh264enc`, `qsvh264enc`, `x264enc`, `openh264enc` | `vah264dec`, `nvh264dec`, `qsvh264dec`, `avdec_h264`, `openh264dec` |
+Кандидаты (порядок = предпочтение внутри кодека):
 
-Выбранная пара показывается в окне рядом с именем источника. Для `x264enc` включаются
+| Платформа | Кодек | Кодировщики | Декодировщики |
+|---|---|---|---|
+| Windows | AV1 | `nvav1enc`, `qsvav1enc`, `amfav1enc` | `d3d11av1dec`, `qsvav1dec`, `avdec_av1`, `dav1ddec` |
+| Windows | HEVC | `nvd3d11h265enc`, `nvautogpuh265enc`, `mfh265enc`, `qsvh265enc`, `amfh265enc` | `d3d11h265dec`, `qsvh265dec`, `avdec_h265` |
+| Windows | H.264 | `nvd3d11h264enc`, `nvautogpuh264enc`, `mfh264enc`, `qsvh264enc`, `amfh264enc`, `x264enc`, `openh264enc` | `d3d11h264dec`, `qsvh264dec`, `avdec_h264`, `openh264dec` |
+| Linux | AV1 | `vaav1enc`, `nvav1enc`, `qsvav1enc` | `vaav1dec`, `qsvav1dec`, `avdec_av1`, `dav1ddec` |
+| Linux | HEVC | `vah265enc`, `nvautogpuh265enc`, `nvh265enc`, `qsvh265enc` | `vah265dec`, `nvh265dec`, `qsvh265dec`, `avdec_h265` |
+| Linux | H.264 | `vah264enc`, `nvautogpuh264enc`, `nvh264enc`, `qsvh264enc`, `x264enc`, `openh264enc` | `vah264dec`, `nvh264dec`, `qsvh264dec`, `avdec_h264`, `openh264dec` |
+
+В ручном выборе дополнительно доступны `x265enc` (HEVC) и `svtav1enc` (AV1). Выбранные кодек
+и пара показываются в окне рядом с именем источника. Для `x264enc` и `x265enc` включаются
 `tune=zerolatency` и `speed-preset=ultrafast`: значения по умолчанию рассчитаны на запись
 файла, а не на живой тракт.
 
@@ -207,10 +224,16 @@ sudo apt install -y build-essential cmake ninja-build pkg-config clang lld llvm 
 sudo apt install -y qml6-module-qtquick qml6-module-qtquick-window \
   qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-templates \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
-  gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-nice gstreamer1.0-pipewire
+  gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-nice gstreamer1.0-pipewire \
+  gstreamer1.0-gl gstreamer1.0-qt6
 
-# захват экрана: портал и бэкенд под своё окружение (gnome / kde / gtk / wlr)
-sudo apt install -y pipewire xdg-desktop-portal xdg-desktop-portal-gtk
+# захват экрана: портал и бэкенд под своё окружение.
+# ScreenCast реализуют только бэкенды с доступом к композитору:
+#   GNOME        — xdg-desktop-portal-gnome
+#   KDE Plasma   — xdg-desktop-portal-kde
+#   sway/wlroots — xdg-desktop-portal-wlr (+ slurp для выбора области)
+# xdg-desktop-portal-gtk ScreenCast НЕ реализует. Пример для GNOME:
+sudo apt install -y pipewire xdg-desktop-portal xdg-desktop-portal-gnome
 
 cmake -S client -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
@@ -223,6 +246,17 @@ cmake --build build
 busctl --user call org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop \
   org.freedesktop.DBus.Properties Get ss org.freedesktop.portal.ScreenCast version
 ```
+
+Если бэкенд не реализует ScreenCast, клиент показывает
+`CreateSession: No such interface "org.freedesktop.portal.ScreenCast" on object at path
+/org/freedesktop/portal/desktop`. Лечится установкой бэкенда под своё окружение
+(см. выше; `xdg-desktop-portal-gtk` ScreenCast не даёт) и перезапуском портала:
+`systemctl --user restart xdg-desktop-portal` либо перелогиниванием.
+
+В Debian часть рантайм-элементов вынесена в отдельные пакеты: GL-элементы (`glsinkbin`,
+`glupload`, `glcolorconvert`) — в `gstreamer1.0-gl`, а `qml6glsink` с QML-модулем
+`org.freedesktop.gstreamer.Qt6GLVideoItem` — в `gstreamer1.0-qt6`. Без них Linux-клиент
+не стартует: QML сообщает `module "org.freedesktop.gstreamer.Qt6GLVideoItem" is not installed`.
 
 `libgstreamer-plugins-bad1.0-dev` обязателен: `gstreamer-webrtc-1.0.pc` лежит именно в нём.
 
@@ -336,10 +370,11 @@ LSan выдаёт сотни ложных «утечек». Включайте �
 - **Linux-захват экрана не проверен на железе.** Ветка с порталом собрана под Debian 13,
   но прогон в живой сессии Wayland/X11 ещё не выполнялся.
 - **Петля кодека на Linux не проверена на железе.** Сборка под Debian 13 проходит. В образе
-  сборки нет рантайм-плагинов GStreamer, прогнать цепочку там нельзя; программная связка
-  `x264enc → h264parse → avdec_h264` проверена через `gst-launch-1.0` в MSYS2 CLANG64.
-  Аппаратные `va`/`qsv`/`nv` регистрируются только при наличии драйвера, их выбор проверяется
-  на реальной машине.
+  сборки нет рантайм-плагинов GStreamer, прогнать цепочку там нельзя. В MSYS2 CLANG64 через
+  `gst-launch-1.0` проверены: программный H.264 (`x264enc → h264parse → avdec_h264`),
+  аппаратный HEVC (`nvd3d11h265enc → h265parse → d3d11h265dec`), AV1
+  (`svtav1enc → av1parse → dav1ddec`). Аппаратные `va`/`qsv` на Linux регистрируются только
+  при наличии драйвера, их выбор проверяется на реальной машине.
 - **В петле кодека нет zero-copy.** Кадры экрана снимаются с GPU в системную память перед
   кодировщиком и загружаются обратно внутри него. Прямой предпросмотр zero-copy сохраняет.
 - **libdatachannel не покрывает SFU-логику.** RTX-история, агрегация PLI, кэш последнего IDR,
@@ -355,6 +390,8 @@ LSan выдаёт сотни ложных «утечек». Включайте �
 - [x] Предпросмотр захвата в QML с выбором источника (Windows: камера проверена на железе)
 - [x] Локальная петля H.264 в пайплайне: захват → кодирование → декодирование → показ,
       переключается флажком «Через кодек»; прямой предпросмотр сохранён
+- [x] Автовыбор кодека (аппаратные AV1 → HEVC → H.264 → программный H.264) и ручной выбор
+      кодировщика; декодировщик подбирается под кодек отправителя
 - [ ] Сборка libdatachannel в образе, интеграция в сервер
 - [ ] Сквозной видеопуть: захват монитора → NVENC HEVC → RTP → декод → рендер в QML
 - [ ] Сигналинг и SFU-форвардинг

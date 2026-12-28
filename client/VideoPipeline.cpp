@@ -1,10 +1,32 @@
 #include "VideoPipeline.h"
 #include "VideoSourceModel.h"
 
-#include <cstddef>
+#include <QVariantMap>
+#include <span>
+
+#ifdef Q_OS_WIN
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QProcess>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 #ifdef GROGAR_HAVE_PORTAL
 #include <unistd.h>
+#endif
+
+#ifdef GROGAR_HAVE_X11
+#include "X11Capture.h"
+
+#include <QGuiApplication>
+#include <QScreen>
 #endif
 
 namespace {
@@ -15,21 +37,96 @@ constexpr const char *kSinkFactory = "qml6d3d11sink";
 constexpr const char *kSinkFactory = "qml6glsink";
 #endif
 
-// Порядок = предпочтение: аппаратные кодировщики, затем программный фолбэк.
+enum class Codec { H264, HEVC, AV1 };
+
+const char *codecLabel(Codec codec)
+{
+    switch (codec) {
+    case Codec::H264: return "H.264";
+    case Codec::HEVC: return "HEVC";
+    case Codec::AV1:  return "AV1";
+    }
+    return "";
+}
+
+struct EncoderEntry {
+    const char *factory;
+    Codec codec;
+    bool autoPick;
+};
+
+// Порядок = предпочтение: аппаратные AV1 → аппаратные HEVC → аппаратные H.264 → программный
+// H.264. Программные HEVC/AV1 (autoPick = false) слишком тяжёлые для живого тракта и в
+// автовыбор не входят, но доступны вручную.
 #ifdef Q_OS_WIN
-constexpr const char *kEncoders[] = { "nvd3d11h264enc", "nvautogpuh264enc", "mfh264enc",
-                                      "qsvh264enc", "amfh264enc", "x264enc", "openh264enc" };
-constexpr const char *kDecoders[] = { "d3d11h264dec", "qsvh264dec", "avdec_h264", "openh264dec" };
+constexpr EncoderEntry kEncoders[] = {
+    { "nvav1enc",         Codec::AV1,  true },
+    { "qsvav1enc",        Codec::AV1,  true },
+    { "amfav1enc",        Codec::AV1,  true },
+    { "nvd3d11h265enc",   Codec::HEVC, true },
+    { "nvautogpuh265enc", Codec::HEVC, true },
+    { "mfh265enc",        Codec::HEVC, true },
+    { "qsvh265enc",       Codec::HEVC, true },
+    { "amfh265enc",       Codec::HEVC, true },
+    { "nvd3d11h264enc",   Codec::H264, true },
+    { "nvautogpuh264enc", Codec::H264, true },
+    { "mfh264enc",        Codec::H264, true },
+    { "qsvh264enc",       Codec::H264, true },
+    { "amfh264enc",       Codec::H264, true },
+    { "x264enc",          Codec::H264, true },
+    { "openh264enc",      Codec::H264, true },
+    { "x265enc",          Codec::HEVC, false },
+    { "svtav1enc",        Codec::AV1,  false },
+};
+constexpr const char *kDecodersH264[] = { "d3d11h264dec", "qsvh264dec", "avdec_h264", "openh264dec" };
+constexpr const char *kDecodersHEVC[] = { "d3d11h265dec", "qsvh265dec", "avdec_h265" };
+constexpr const char *kDecodersAV1[]  = { "d3d11av1dec", "qsvav1dec", "avdec_av1", "dav1ddec" };
 #else
-constexpr const char *kEncoders[] = { "vah264enc", "nvautogpuh264enc", "nvh264enc",
-                                      "qsvh264enc", "x264enc", "openh264enc" };
-constexpr const char *kDecoders[] = { "vah264dec", "nvh264dec", "qsvh264dec",
-                                      "avdec_h264", "openh264dec" };
+constexpr EncoderEntry kEncoders[] = {
+    { "vaav1enc",         Codec::AV1,  true },
+    { "nvav1enc",         Codec::AV1,  true },
+    { "qsvav1enc",        Codec::AV1,  true },
+    { "vah265enc",        Codec::HEVC, true },
+    { "nvautogpuh265enc", Codec::HEVC, true },
+    { "nvh265enc",        Codec::HEVC, true },
+    { "qsvh265enc",       Codec::HEVC, true },
+    { "vah264enc",        Codec::H264, true },
+    { "nvautogpuh264enc", Codec::H264, true },
+    { "nvh264enc",        Codec::H264, true },
+    { "qsvh264enc",       Codec::H264, true },
+    { "x264enc",          Codec::H264, true },
+    { "openh264enc",      Codec::H264, true },
+    { "x265enc",          Codec::HEVC, false },
+    { "svtav1enc",        Codec::AV1,  false },
+};
+constexpr const char *kDecodersH264[] = { "vah264dec", "nvh264dec", "qsvh264dec",
+                                          "avdec_h264", "openh264dec" };
+constexpr const char *kDecodersHEVC[] = { "vah265dec", "nvh265dec", "qsvh265dec", "avdec_h265" };
+constexpr const char *kDecodersAV1[]  = { "vaav1dec", "qsvav1dec", "avdec_av1", "dav1ddec" };
 #endif
 
+std::span<const char *const> decodersFor(Codec codec)
+{
+    switch (codec) {
+    case Codec::H264: return kDecodersH264;
+    case Codec::HEVC: return kDecodersHEVC;
+    case Codec::AV1:  return kDecodersAV1;
+    }
+    return {};
+}
+
+const char *parserFor(Codec codec)
+{
+    switch (codec) {
+    case Codec::H264: return "h264parse";
+    case Codec::HEVC: return "h265parse";
+    case Codec::AV1:  return "av1parse";
+    }
+    return nullptr;
+}
+
 // Элемент может быть зарегистрирован, но не работать без драйвера: переход в READY это отсекает.
-template <std::size_t N>
-GstElement *makeFirstAvailable(const char *const (&factories)[N], QString &chosen)
+GstElement *makeFirstAvailable(std::span<const char *const> factories, QString &chosen)
 {
     for (const char *factory : factories) {
         GstElement *element = gst_element_factory_make(factory, nullptr);
@@ -43,6 +140,18 @@ GstElement *makeFirstAvailable(const char *const (&factories)[N], QString &chose
         gst_object_unref(element);
     }
     return nullptr;
+}
+
+bool encoderUsable(const char *factory)
+{
+    GstElement *element = gst_element_factory_make(factory, nullptr);
+    if (!element)
+        return false;
+    const bool usable =
+        gst_element_set_state(element, GST_STATE_READY) != GST_STATE_CHANGE_FAILURE;
+    gst_element_set_state(element, GST_STATE_NULL);
+    gst_object_unref(element);
+    return usable;
 }
 
 } // namespace
@@ -60,7 +169,30 @@ VideoPipeline::VideoPipeline(VideoSourceModel *sources, QObject *parent)
                      .arg(QLatin1StringView(kSinkFactory)));
     }
 
+    encoderOptions_.append(QVariantMap{
+        { QStringLiteral("id"), QStringLiteral("auto") },
+        { QStringLiteral("label"), QStringLiteral("Авто — лучший аппаратный") },
+    });
+    for (const EncoderEntry &entry : kEncoders) {
+        if (!encoderUsable(entry.factory))
+            continue;
+        encoderOptions_.append(QVariantMap{
+            { QStringLiteral("id"), QLatin1StringView(entry.factory) },
+            { QStringLiteral("label"),
+              QStringLiteral("%1 · %2").arg(QLatin1StringView(entry.factory),
+                                           QLatin1StringView(codecLabel(entry.codec))) },
+        });
+    }
+
     connect(&busTimer_, &QTimer::timeout, this, &VideoPipeline::pollBus);
+
+#ifdef GROGAR_HAVE_X11
+    connect(&x11Timer_, &QTimer::timeout, this, &VideoPipeline::pollX11Window);
+#endif
+
+#ifdef Q_OS_WIN
+    connect(&wgcWindowTimer_, &QTimer::timeout, this, &VideoPipeline::pollWgcWindow);
+#endif
 
 #ifdef GROGAR_HAVE_PORTAL
     portal_ = new ScreenCastPortal(this);
@@ -140,6 +272,14 @@ void VideoPipeline::setPending(bool value)
     emit pendingChanged();
 }
 
+void VideoPipeline::setPendingMessage(const QString &text)
+{
+    if (pendingMessage_ == text)
+        return;
+    pendingMessage_ = text;
+    emit pendingMessageChanged();
+}
+
 void VideoPipeline::setCodecEnabled(bool value)
 {
     if (codecEnabled_ == value)
@@ -160,6 +300,18 @@ void VideoPipeline::setCodecChain(const QString &text)
     emit codecChainChanged();
 }
 
+void VideoPipeline::setEncoderChoice(const QString &value)
+{
+    if (encoderChoice_ == value)
+        return;
+    encoderChoice_ = value;
+    emit encoderChoiceChanged();
+
+    // Как и смена режима кодека, смена кодировщика пересоздаёт пайплайн целиком.
+    if (active() && currentRow_ >= 0)
+        select(currentRow_);
+}
+
 void VideoPipeline::select(int row)
 {
     teardown();
@@ -172,18 +324,125 @@ void VideoPipeline::select(int row)
     }
 
 #ifdef GROGAR_HAVE_PORTAL
-    if (sources_->isPortalScreen(row)) {
+    const quint32 portalTypes = sources_->portalTypes(row);
+    if (portalTypes != 0) {
         pendingSourceName_ = sources_->nameAt(row);
+        pendingPortalTypes_ = portalTypes;
+        setPendingMessage(QStringLiteral("Выберите источник в системном диалоге…"));
         setPending(true);
-        portal_->start();
+        portal_->start(portalTypes);
         return;
     }
 #endif
 
-    startWithSource(sources_->createElement(row), sources_->nameAt(row));
+#ifdef Q_OS_WIN
+    const quint64 hwnd = sources_->windowHandleAt(row);
+    if (hwnd != 0) {
+        startWgcWindow(hwnd, sources_->nameAt(row));
+        return;
+    }
+#endif
+
+    startWithSource(sources_->createElement(row), sources_->nameAt(row),
+                    sources_->x11WindowAt(row));
 }
 
-void VideoPipeline::startWithSource(GstElement *source, const QString &name)
+#ifdef Q_OS_WIN
+void VideoPipeline::startWgcWindow(quint64 hwnd, const QString &name)
+{
+    const QString helperPath = QDir(QCoreApplication::applicationDirPath())
+                                   .filePath(QStringLiteral("GrogarWgcHelper.exe"));
+    if (!QFile::exists(helperPath)) {
+        setError(QStringLiteral("GrogarWgcHelper.exe не найден рядом с клиентом"));
+        return;
+    }
+
+    pendingSourceName_ = name;
+    wgcHwnd_ = hwnd;
+    wgcStderr_.clear();
+    wgcPipeName_ = QStringLiteral("\\\\.\\pipe\\grogar-wgc-%1-%2")
+                       .arg(QCoreApplication::applicationPid())
+                       .arg(++wgcCounter_);
+    setPendingMessage(QStringLiteral("Запуск захвата окна…"));
+    setPending(true);
+
+    wgcProcess_ = new QProcess(this);
+    wgcProcess_->setProgram(helperPath);
+    wgcProcess_->setArguments({ QString::number(hwnd), wgcPipeName_,
+                                QString::number(QCoreApplication::applicationPid()) });
+
+    connect(wgcProcess_, &QProcess::readyReadStandardOutput, this, [this] {
+        if (wgcProcess_ && wgcProcess_->readAllStandardOutput().contains("READY"))
+            onWgcReady();
+    });
+    connect(wgcProcess_, &QProcess::readyReadStandardError, this, [this] {
+        if (wgcProcess_)
+            wgcStderr_ += QString::fromUtf8(wgcProcess_->readAllStandardError());
+    });
+    connect(wgcProcess_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) {
+            setError(QStringLiteral("Не удалось запустить GrogarWgcHelper"));
+            teardown();
+        }
+    });
+    connect(wgcProcess_, &QProcess::finished, this,
+            [this](int exitCode, QProcess::ExitStatus) {
+        // Штатная остановка (stopWgcHelper) отключает сигналы заранее,
+        // сюда приходит только неожиданное завершение хелпера.
+        QString message = wgcStderr_.trimmed();
+        if (message.isEmpty())
+            message = QStringLiteral("Хелпер захвата окна завершился (код %1)").arg(exitCode);
+        setError(message);
+        teardown();
+    });
+    wgcProcess_->start();
+}
+
+void VideoPipeline::onWgcReady()
+{
+    if (!wgcProcess_)
+        return;
+
+    GstElement *source = gst_element_factory_make("d3d11ipcsrc", nullptr);
+    if (!source) {
+        setError(QStringLiteral("Элемент GStreamer d3d11ipcsrc недоступен"));
+        teardown();
+        return;
+    }
+    g_object_set(source,
+                 "pipe-name", wgcPipeName_.toUtf8().constData(),
+                 "do-timestamp", TRUE,
+                 nullptr);
+
+    setPending(false);
+    startWithSource(source, pendingSourceName_);
+    if (active())
+        wgcWindowTimer_.start(250);
+}
+
+void VideoPipeline::stopWgcHelper()
+{
+    wgcWindowTimer_.stop();
+    wgcHwnd_ = 0;
+    if (!wgcProcess_)
+        return;
+    wgcProcess_->disconnect(this);
+    wgcProcess_->kill();
+    wgcProcess_->waitForFinished(2000);
+    wgcProcess_->deleteLater();
+    wgcProcess_ = nullptr;
+}
+
+void VideoPipeline::pollWgcWindow()
+{
+    if (wgcHwnd_ != 0 && !IsWindow(reinterpret_cast<HWND>(wgcHwnd_))) {
+        setError(QStringLiteral("Окно больше недоступно"));
+        teardown();
+    }
+}
+#endif
+
+void VideoPipeline::startWithSource(GstElement *source, const QString &name, quint32 x11Window)
 {
     if (!source) {
         setError(QStringLiteral("Не удалось создать источник"));
@@ -217,6 +476,33 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name)
     }
     g_object_set(output, "sink", sink, nullptr);
     gst_object_unref(sink);
+#endif
+
+#ifdef GROGAR_HAVE_X11
+    if (x11Window != 0) {
+        GstElement *crop = gst_element_factory_make("videocrop", nullptr);
+        if (!crop) {
+            gst_object_unref(output);
+            discard();
+            setError(QStringLiteral("Не удалось создать videocrop"));
+            return;
+        }
+        const QRect geometry = X11Capture::windowGeometry(x11Window);
+        if (!geometry.isValid()) {
+            gst_object_unref(crop);
+            gst_object_unref(output);
+            discard();
+            setError(QStringLiteral("Окно больше недоступно"));
+            return;
+        }
+        x11WindowId_ = x11Window;
+        x11Crop_ = crop;
+        x11Geometry_ = geometry;
+        QScreen *primary = QGuiApplication::primaryScreen();
+        x11RootSize_ = primary->virtualSize() * primary->devicePixelRatio();
+        applyX11Crop(geometry);
+        chain.append(crop);
+    }
 #endif
 
     if (codecEnabled_) {
@@ -271,10 +557,45 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name)
     setCurrentSource(name);
     emit activeChanged();
     busTimer_.start(100);
+
+#ifdef GROGAR_HAVE_X11
+    if (x11WindowId_ != 0)
+        x11Timer_.start(250);
+#endif
 }
 
-// Звенья кодека: приведение к системной памяти → encoder → h264parse → decoder.
+#ifdef GROGAR_HAVE_X11
+void VideoPipeline::applyX11Crop(const QRect &geometry)
+{
+    const int left = qMax(0, geometry.x());
+    const int top = qMax(0, geometry.y());
+    const int right = qMax(0, x11RootSize_.width() - geometry.x() - geometry.width());
+    const int bottom = qMax(0, x11RootSize_.height() - geometry.y() - geometry.height());
+    g_object_set(x11Crop_, "left", left, "top", top, "right", right, "bottom", bottom, nullptr);
+}
+
+void VideoPipeline::pollX11Window()
+{
+    if (!pipeline_ || x11WindowId_ == 0)
+        return;
+
+    const QRect geometry = X11Capture::windowGeometry(x11WindowId_);
+    if (!geometry.isValid()) {
+        setError(QStringLiteral("Окно больше недоступно"));
+        teardown();
+        return;
+    }
+    if (geometry == x11Geometry_)
+        return;
+
+    x11Geometry_ = geometry;
+    applyX11Crop(geometry);
+}
+#endif
+
+// Звенья кодека: приведение к системной памяти → encoder → parser → decoder.
 // Между encoder и decoder позже встанет транспорт (RTP через webrtcbin).
+// Отправитель выбирает кодировщик (авто или вручную), получатель декодирует тем, что есть.
 QVector<GstElement *> VideoPipeline::createCodecStages()
 {
     QVector<GstElement *> stages;
@@ -302,36 +623,70 @@ QVector<GstElement *> VideoPipeline::createCodecStages()
     }
     stages.append(convert);
 
+    const EncoderEntry *entry = nullptr;
+    GstElement *encoder = nullptr;
     QString encoderName;
-    GstElement *encoder = makeFirstAvailable(kEncoders, encoderName);
-    if (!encoder) {
-        discard();
-        setError(QStringLiteral("Нет доступного кодировщика H.264"));
-        return {};
+    if (encoderChoice_ == QLatin1StringView("auto")) {
+        for (const EncoderEntry &candidate : kEncoders) {
+            if (!candidate.autoPick)
+                continue;
+            encoder = makeFirstAvailable({ &candidate.factory, 1 }, encoderName);
+            if (encoder) {
+                entry = &candidate;
+                break;
+            }
+        }
+        if (!encoder) {
+            discard();
+            setError(QStringLiteral("Нет доступного кодировщика"));
+            return {};
+        }
+    } else {
+        for (const EncoderEntry &candidate : kEncoders) {
+            if (encoderChoice_ == QLatin1StringView(candidate.factory)) {
+                entry = &candidate;
+                break;
+            }
+        }
+        if (!entry) {
+            discard();
+            setError(QStringLiteral("Неизвестный кодировщик: %1").arg(encoderChoice_));
+            return {};
+        }
+        encoder = makeFirstAvailable({ &entry->factory, 1 }, encoderName);
+        if (!encoder) {
+            discard();
+            setError(QStringLiteral("Кодировщик %1 недоступен").arg(encoderChoice_));
+            return {};
+        }
     }
     stages.append(encoder);
 
-    GstElement *parser = gst_element_factory_make("h264parse", nullptr);
+    const char *parserFactory = parserFor(entry->codec);
+    GstElement *parser = gst_element_factory_make(parserFactory, nullptr);
     if (!parser) {
         discard();
-        setError(QStringLiteral("Не удалось создать h264parse"));
+        setError(QStringLiteral("Не удалось создать %1").arg(QLatin1StringView(parserFactory)));
         return {};
     }
-    // SPS/PPS перед каждым ключевым кадром: получатель, подключившийся позже
-    // потока, должен суметь начать декодирование с произвольного IDR.
-    g_object_set(parser, "config-interval", -1, nullptr);
+    if (entry->codec != Codec::AV1) {
+        // SPS/PPS (для HEVC ещё и VPS) перед каждым ключевым кадром: получатель,
+        // подключившийся позже потока, должен суметь начать декодирование с произвольного IDR.
+        g_object_set(parser, "config-interval", -1, nullptr);
+    }
     stages.append(parser);
 
     QString decoderName;
-    GstElement *decoder = makeFirstAvailable(kDecoders, decoderName);
+    GstElement *decoder = makeFirstAvailable(decodersFor(entry->codec), decoderName);
     if (!decoder) {
         discard();
-        setError(QStringLiteral("Нет доступного декодировщика H.264"));
+        setError(QStringLiteral("Нет доступного декодировщика %1")
+                     .arg(QLatin1StringView(codecLabel(entry->codec))));
         return {};
     }
     stages.append(decoder);
 
-    if (encoderName == QLatin1StringView("x264enc")) {
+    if (encoderName == QLatin1StringView("x264enc") || encoderName == QLatin1StringView("x265enc")) {
         gst_util_set_object_arg(G_OBJECT(encoder), "tune", "zerolatency");
         gst_util_set_object_arg(G_OBJECT(encoder), "speed-preset", "ultrafast");
     } else if (encoderName == QLatin1StringView("openh264enc")) {
@@ -339,7 +694,8 @@ QVector<GstElement *> VideoPipeline::createCodecStages()
         g_object_set(encoder, "bitrate", 4000000u, nullptr);
     }
 
-    setCodecChain(QStringLiteral("%1 → %2").arg(encoderName, decoderName));
+    setCodecChain(QStringLiteral("%1 · %2 → %3")
+                      .arg(QLatin1StringView(codecLabel(entry->codec)), encoderName, decoderName));
     return stages;
 }
 
@@ -353,8 +709,19 @@ void VideoPipeline::teardown()
     busTimer_.stop();
     setPending(false);
 
+#ifdef Q_OS_WIN
+    stopWgcHelper();
+#endif
+
+#ifdef GROGAR_HAVE_X11
+    x11Timer_.stop();
+    x11WindowId_ = 0;
+    x11Crop_ = nullptr;
+#endif
+
 #ifdef GROGAR_HAVE_PORTAL
     pendingSourceName_.clear();
+    pendingPortalTypes_ = 0;
     portal_->close();
     if (portalFd_ >= 0) {
         ::close(portalFd_);

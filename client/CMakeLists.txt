@@ -22,11 +22,15 @@ configure_file(${GROGAR_VIDEO_SURFACE} ${CMAKE_CURRENT_BINARY_DIR}/VideoSurface.
 set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/VideoSurface.qml
     PROPERTIES QT_RESOURCE_ALIAS VideoSurface.qml)
 
-# Захват экрана на Linux идёт через xdg-desktop-portal, для D-Bus нужен Qt6::DBus.
-set(GROGAR_PORTAL_SOURCES "")
+# Захват экрана на Linux: портал (Wayland, Qt6::DBus) и прямой захват X11
+# через ximagesrc без портала (XFCE и прочие окружения без ScreenCast-бэкенда).
+set(GROGAR_LINUX_SOURCES "")
 if(NOT WIN32)
     find_package(Qt6 6.8 REQUIRED COMPONENTS DBus)
-    set(GROGAR_PORTAL_SOURCES ScreenCastPortal.h ScreenCastPortal.cpp)
+    pkg_check_modules(XCB REQUIRED IMPORTED_TARGET xcb)
+    set(GROGAR_LINUX_SOURCES
+        ScreenCastPortal.h ScreenCastPortal.cpp
+        X11Capture.h X11Capture.cpp)
 endif()
 
 qt_add_executable(Grogar
@@ -35,7 +39,7 @@ qt_add_executable(Grogar
     VideoSourceModel.cpp
     VideoPipeline.h
     VideoPipeline.cpp
-    ${GROGAR_PORTAL_SOURCES}
+    ${GROGAR_LINUX_SOURCES}
 )
 
 # Каталог модуля не должен совпадать с путём исполняемого файла: на Linux
@@ -57,12 +61,22 @@ target_link_libraries(Grogar PRIVATE
 )
 
 if(NOT WIN32)
-    target_link_libraries(Grogar PRIVATE Qt6::DBus)
-    target_compile_definitions(Grogar PRIVATE GROGAR_HAVE_PORTAL)
+    target_link_libraries(Grogar PRIVATE Qt6::DBus PkgConfig::XCB)
+    target_compile_definitions(Grogar PRIVATE GROGAR_HAVE_PORTAL GROGAR_HAVE_X11)
 endif()
 
 if(WIN32)
-    target_link_libraries(Grogar PRIVATE user32)
+    target_link_libraries(Grogar PRIVATE user32 dwmapi)
+
+    # Захват одного окна: WGC в MSYS2-сборке GStreamer нет, поэтому отдельный
+    # хелпер отдаёт кадры через d3d11ipcsink, клиент принимает d3d11ipcsrc.
+    pkg_check_modules(GST_APP REQUIRED IMPORTED_TARGET gstreamer-app-1.0)
+    pkg_check_modules(GST_D3D11 REQUIRED IMPORTED_TARGET gstreamer-d3d11-1.0)
+    add_executable(GrogarWgcHelper WIN32 WgcHelper.cpp)
+    target_compile_definitions(GrogarWgcHelper PRIVATE GST_USE_UNSTABLE_API)
+    target_link_libraries(GrogarWgcHelper PRIVATE
+        PkgConfig::GStreamer PkgConfig::GST_APP PkgConfig::GST_D3D11
+        d3d11 dxgi uuid runtimeobject user32)
 
     set(GROGAR_QT6D3D11_PLUGIN "" CACHE FILEPATH
         "Путь к libgstqt6d3d11.dll (по умолчанию ищется в third_party)")

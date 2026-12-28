@@ -13,10 +13,13 @@ class ScreenCastPortal : public QObject
     Q_OBJECT
 
 public:
+    // Битовая маска типов источников SelectSources, как в протоколе портала.
+    enum SourceType : quint32 { Monitor = 1, Window = 2 };
+
     explicit ScreenCastPortal(QObject *parent = nullptr);
     ~ScreenCastPortal() override;
 
-    void start();
+    void start(quint32 sourceTypes);
     void close();
 
 signals:
@@ -42,6 +45,7 @@ private:
     QString nextToken();
 
     Step step_ = Step::Idle;
+    quint32 sourceTypes_ = Monitor;
     QString sessionPath_;
     QString currentRequest_;
     QByteArray requestSlot_;

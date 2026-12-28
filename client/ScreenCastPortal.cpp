@@ -100,12 +100,26 @@ void ScreenCastPortal::invoke(const QString &method, const QList<QVariant> &args
         if (step_ != step)
             return;
         const QDBusPendingReply<> reply = *call;
-        if (reply.isError())
-            fail(QStringLiteral("%1: %2").arg(method, reply.error().message()));
+        if (reply.isError()) {
+            const QDBusError error = reply.error();
+            // Бэкенд портала не реализует ScreenCast (например, стоит только
+            // xdg-desktop-portal-gtk). Сырой текст D-Bus не говорит, что делать.
+            if (error.name() == QLatin1StringView("org.freedesktop.DBus.Error.UnknownInterface")
+                || error.message().contains(QLatin1StringView("No such interface"))) {
+                fail(QStringLiteral(
+                    "ScreenCast недоступен: бэкенд портала не реализует захват экрана. "
+                    "Установите бэкенд под своё окружение (GNOME — xdg-desktop-portal-gnome, "
+                    "KDE — xdg-desktop-portal-kde, sway/wlroots — xdg-desktop-portal-wlr; "
+                    "xdg-desktop-portal-gtk не подходит) и перезапустите портал: "
+                    "systemctl --user restart xdg-desktop-portal"));
+                return;
+            }
+            fail(QStringLiteral("%1: %2").arg(method, error.message()));
+        }
     });
 }
 
-void ScreenCastPortal::start()
+void ScreenCastPortal::start(quint32 sourceTypes)
 {
     if (step_ != Step::Idle)
         return;
@@ -114,6 +128,8 @@ void ScreenCastPortal::start()
         fail(QStringLiteral("Сессионная шина D-Bus недоступна"));
         return;
     }
+
+    sourceTypes_ = sourceTypes;
 
     step_ = Step::CreateSession;
     const QString handle = nextToken();
@@ -138,7 +154,7 @@ void ScreenCastPortal::selectSources()
 
     const QVariantMap options{
         { QStringLiteral("handle_token"), handle },
-        { QStringLiteral("types"), QVariant::fromValue(3u) },
+        { QStringLiteral("types"), QVariant::fromValue(sourceTypes_) },
         { QStringLiteral("multiple"), false },
     };
     invoke(QStringLiteral("SelectSources"),
