@@ -59,17 +59,18 @@ bool h265Keyframe(std::span<const std::byte> payload)
     if (irap(nal))
         return true;
     if (nal == 48) { // AP: агрегация
-        size_t pos = 1;
-        while (pos + 2 <= payload.size()) {
-            const uint16_t len = be16(payload, pos);
-            if (len == 0 || pos + 2 + len > payload.size())
-                break;
-            if (irap((u8(payload[pos + 2]) >> 1) & 0x3F))
-                return true;
-            pos += 2 + len;
-        }
-        return false;
-    }
+		// PayloadHdr H.265 = 2 байта; первый вложенный NAL начинается с payload[2].
+		size_t pos = 2;
+		while (pos + 2 <= payload.size()) {
+			const uint16_t len = be16(payload, pos);
+			if (len == 0 || pos + 2 + len > payload.size())
+				break;
+			if (irap((u8(payload[pos + 2]) >> 1) & 0x3F))
+				return true;
+			pos += 2 + len;
+		}
+		return false;
+	}
     if (nal == 49 && payload.size() >= 3) // FU
         return (u8(payload[2]) & 0x80) != 0 && irap(u8(payload[2]) & 0x3F);
     return false;

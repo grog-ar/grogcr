@@ -5,6 +5,7 @@
 #include <QQuickItem>
 #include <QRect>
 #include <QSize>
+#include <QMutex>
 #include <QTimer>
 #include <QVariantList>
 #include <QVector>
@@ -34,7 +35,10 @@ class VideoPipeline : public QObject
     Q_PROPERTY(QString serverAddress READ serverAddress WRITE setServerAddress NOTIFY serverAddressChanged)
     Q_PROPERTY(QString codecChain READ codecChain NOTIFY codecChainChanged)
     Q_PROPERTY(QString encoderChoice READ encoderChoice WRITE setEncoderChoice NOTIFY encoderChoiceChanged)
-    Q_PROPERTY(QVariantList encoderOptions READ encoderOptions CONSTANT)
+	Q_PROPERTY(QVariantList encoderOptions READ encoderOptions CONSTANT)
+	Q_PROPERTY(QString resolutionChoice READ resolutionChoice WRITE setResolutionChoice NOTIFY resolutionChoiceChanged)
+	Q_PROPERTY(QVariantList resolutionOptions READ resolutionOptions CONSTANT)
+	Q_PROPERTY(int bitrateKbps READ bitrateKbps WRITE setBitrateKbps NOTIFY bitrateKbpsChanged)
 
 public:
     explicit VideoPipeline(VideoSourceModel *sources, QObject *parent = nullptr);
@@ -53,7 +57,12 @@ public:
     QString codecChain() const { return codecChain_; }
     QString encoderChoice() const { return encoderChoice_; }
     QVariantList encoderOptions() const { return encoderOptions_; }
-    void setEncoderChoice(const QString &value);
+	void setEncoderChoice(const QString &value);
+	QString resolutionChoice() const { return resolutionChoice_; }
+	void setResolutionChoice(const QString &value);
+	QVariantList resolutionOptions() const { return resolutionOptions_; }
+	int bitrateKbps() const { return bitrateKbps_; }
+	void setBitrateKbps(int value);
     void setServerAddress(const QString &value);
 
     Q_INVOKABLE void select(int row);
@@ -70,6 +79,8 @@ signals:
     void serverAddressChanged();
     void codecChainChanged();
     void encoderChoiceChanged();
+	void resolutionChoiceChanged();
+	void bitrateKbpsChanged();
 
 private:
     void teardown();
@@ -123,6 +134,9 @@ private:
     QString pendingMessage_;
     QString pendingSourceName_;
     QString encoderChoice_ = QStringLiteral("auto");
+	QString resolutionChoice_ = QStringLiteral("auto");
+	QVariantList resolutionOptions_;
+	int bitrateKbps_ = 0; // 0 = авто: эвристика от разрешения (см. autoBitrateKbps)
     QString serverAddress_ = QStringLiteral("ws://spiel.crabdance.com:8000");
     QVariantList encoderOptions_;
     bool pending_ = false;
@@ -132,8 +146,14 @@ private:
     SignalingClient *signaling_ = nullptr;
     GstElement *webrtc_ = nullptr;
     GstPad *pendingPad_ = nullptr;
-    GstPad *receiveProbePad_ = nullptr;
-    gulong receiveProbeId_ = 0;
+     // B12: поля пишутся из потокового потока (onPadAdded) и читаются/обнуляются
+ // из main-thread (clearReceiveProbe) — доступ только под receiveProbeMutex_.
+ // receiveProbeAllowed_ = false на время teardown: запрещает установку probe
+ // после очистки (иначе висячий receiveProbePad_ и блокировка при set_state(NULL)).
+ QMutex receiveProbeMutex_;
+ bool receiveProbeAllowed_ = true;
+ GstPad *receiveProbePad_ = nullptr;
+ gulong receiveProbeId_ = 0;
     bool signalingConnected_ = false;
     bool signalingClosing_ = false;
     bool negotiationRequested_ = false;

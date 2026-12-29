@@ -4,6 +4,7 @@
 
 #include <QDebug>
 #include <QMetaObject>
+#include <QMutexLocker>
 #include <QStringList>
 #include <QUrl>
 #include <QVariantMap>
@@ -202,6 +203,60 @@ struct OfferCtx {
     GstElement *webrtc; // владеет ссылкой
 };
 
+// Единицы bitrate у плагинов разные: kbit/s (x264/nv/va/qsv), bit/s (openh264/mf/amf).
+// Определяем по описанию свойства; имя — bitrate либо target-bitrate (svtav1enc).
+void applyBitrateKbps(GstElement *encoder, guint kbps)
+{
+    GObjectClass *klass = G_OBJECT_GET_CLASS(encoder);
+    const char *name = g_object_class_find_property(klass, "bitrate") ? "bitrate" : "target-bitrate";
+    GParamSpec *spec = g_object_class_find_property(klass, name);
+    if (!spec)
+        return;
+    const QString blurb = QString::fromUtf8(g_param_spec_get_blurb(spec)).toLower();
+    const bool perKilo = blurb.contains(QLatin1StringView("kbit"))
+        || blurb.contains(QLatin1StringView("kbps"));
+    g_object_set(encoder, name, perKilo ? kbps : kbps * 1000u, nullptr);
+}
+
+// Эвристика автобитрейта: бит на пиксель кадра. 1080p30: H.264 ≈ 6.2 Мбит/с,
+// HEVC ≈ 4.4 Мбит/с (прежний «рабочий» уровень), AV1 ≈ 3.7 Мбит/с.
+// framerate 0/1 (WGC → MF) трактуем как 30 fps. Кламп 300..20000 kbit/s.
+guint autoBitrateKbps(Codec codec, int width, int height, int fpsNum, int fpsDen)
+{
+    const double bpp = codec == Codec::H264 ? 0.10 : codec == Codec::HEVC ? 0.07 : 0.06;
+    const double fps = fpsNum > 0 && fpsDen > 0 ? double(fpsNum) / fpsDen : 30.0;
+    const double kbps = double(width) * height * fps * bpp / 1000.0;
+    return static_cast<guint>(qBound(300.0, kbps, 20000.0));
+}
+
+struct BitrateProbeCtx {
+    GstElement *encoder; // принадлежит bin, живёт дольше probe
+    Codec codec;
+};
+
+// Probe на sink-паде кодировщика: срабатывает ДО обработчика CAPS (set_format),
+// поэтому bitrate успевает примениться при инициализации кодировщика.
+GstPadProbeReturn onEncoderCapsProbe(GstPad *, GstPadProbeInfo *info, gpointer userData)
+{
+    GstEvent *event = GST_PAD_PROBE_INFO_EVENT(info);
+    if (GST_EVENT_TYPE(event) != GST_EVENT_CAPS)
+        return GST_PAD_PROBE_OK;
+    auto *ctx = static_cast<BitrateProbeCtx *>(userData);
+    GstCaps *caps = nullptr;
+    gst_event_parse_caps(event, &caps);
+    const GstStructure *s = gst_caps_get_structure(caps, 0);
+    int width = 0, height = 0, fpsNum = 0, fpsDen = 1;
+    gst_structure_get_int(s, "width", &width);
+    gst_structure_get_int(s, "height", &height);
+    gst_structure_get_fraction(s, "framerate", &fpsNum, &fpsDen);
+    if (width > 0 && height > 0) {
+        const guint kbps = autoBitrateKbps(ctx->codec, width, height, fpsNum, fpsDen);
+        applyBitrateKbps(ctx->encoder, kbps);
+        qInfo() << "Автобитрейт:" << kbps << "kbit/s для" << width << "x" << height;
+    }
+    return GST_PAD_PROBE_REMOVE;
+}
+
 const char *iceConnectionStateName(GstWebRTCICEConnectionState state)
 {
     switch (state) {
@@ -268,6 +323,26 @@ VideoPipeline::VideoPipeline(VideoSourceModel *sources, QObject *parent)
                                            QLatin1StringView(codecLabel(entry.codec))) },
         });
     }
+
+	resolutionOptions_.append(QVariantMap{
+		{ QStringLiteral("id"), QStringLiteral("auto") },
+		{ QStringLiteral("label"), QStringLiteral("Авто — как у источника") },
+	});
+	// Размеры должны быть кратны 16 (требование VA-API и многих аппаратных энкодеров).
+	// 854x480 и 640x360 не кратны 16, что вызывает отказ vah264enc/nvh264enc.
+	const struct { const char *id; const char *label; } kResolutions[] = {
+		{ "3840x2160", "2160p · 3840×2160" },
+		{ "2560x1440", "1440p · 2560×1440" },
+		{ "1920x1080", "1080p · 1920×1080" },
+		{ "1280x720",  "720p · 1280×720" },
+		{ "848x480",   "480p · 848×480" },
+		{ "640x368",   "360p · 640×368" },
+	};
+	for (const auto &r : kResolutions)
+		resolutionOptions_.append(QVariantMap{
+			{ QStringLiteral("id"), QLatin1StringView(r.id) },
+			{ QStringLiteral("label"), QString::fromUtf8(r.label) },
+		});
 
     connect(&busTimer_, &QTimer::timeout, this, &VideoPipeline::pollBus);
     connectSignaling();
@@ -411,6 +486,29 @@ void VideoPipeline::setEncoderChoice(const QString &value)
         select(currentRow_);
 }
 
+void VideoPipeline::setResolutionChoice(const QString &value)
+{
+    if (resolutionChoice_ == value)
+        return;
+    resolutionChoice_ = value;
+    emit resolutionChoiceChanged();
+    // Разрешение влияет только на сетевой тракт; предпросмотр не трогаем.
+    if (active() && serverEnabled_ && currentRow_ >= 0)
+        select(currentRow_);
+}
+
+void VideoPipeline::setBitrateKbps(int value)
+{
+    value = qMax(0, value);
+    if (bitrateKbps_ == value)
+        return;
+    bitrateKbps_ = value;
+    emit bitrateKbpsChanged();
+    if (active() && serverEnabled_ && currentRow_ >= 0)
+        select(currentRow_);
+}
+
+
 void VideoPipeline::select(int row)
 {
     teardown();
@@ -549,19 +647,23 @@ GstElement *VideoPipeline::createOutput()
         return nullptr;
     }
     g_object_set(sink, "widget", videoItem_.data(), "force-aspect-ratio", TRUE, nullptr);
-
 #ifndef Q_OS_WIN
-    // qml6glsink принимает только GLMemory, glsinkbin добавляет glupload/glcolorconvert.
     GstElement *output = gst_element_factory_make("glsinkbin", nullptr);
     if (!output) {
         gst_object_unref(sink);
         setError(QStringLiteral("Не удалось создать glsinkbin"));
         return nullptr;
     }
+    // B13: поглощаем floating-ссылку до передачи в свойство: "sink" glsinkbin
+    // (gst_bin_set_sink) берёт собственную ссылку, наша освободжается unref'ом ниже.
+    // Без ref_sink g_object_set+unref обнуляли refcount и убивали элемент.
+    gst_object_ref_sink(sink);
     g_object_set(output, "sink", sink, nullptr);
     gst_object_unref(sink);
     return output;
 #else
+    // Windows: возвращаем sink как есть — floating-ссылку поглотит gst_bin_add.
+    // Здесь ref_sink/unref запрещён: элемент будет уничтожен до возврата.
     return sink;
 #endif
 }
@@ -660,7 +762,8 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name, qui
             return;
         }
         // Джиттер-буфер живёт внутри webrtcbin (rtpjitterbuffer), задержка — его latency.
-        g_object_set(webrtc_, "latency", 100u, nullptr);
+        // 100 мс мало для NACK через WAN: запрос+повтор должны успеть в окно буфера.
+		g_object_set(webrtc_, "latency", 200u, nullptr);
         g_signal_connect(webrtc_, "on-negotiation-needed", G_CALLBACK(onNegotiationNeeded), this);
         g_signal_connect(webrtc_, "on-ice-candidate", G_CALLBACK(onIceCandidate), this);
         g_signal_connect(webrtc_, "pad-added", G_CALLBACK(onPadAdded), this);
@@ -684,6 +787,10 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name, qui
         chain.append(output);
     }
 
+    {
+        QMutexLocker locker(&receiveProbeMutex_);
+        receiveProbeAllowed_ = true;
+    }
     pipeline_ = gst_pipeline_new("grogar-preview");
     for (GstElement *element : chain)
         gst_bin_add(GST_BIN(pipeline_), element);
@@ -738,10 +845,43 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name, qui
     }
 
     if (gst_element_set_state(pipeline_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
-        setError(QStringLiteral("Не удалось запустить пайплайн"));
-        teardown();
-        return;
-    }
+		QString reason = QStringLiteral("Не удалось запустить пайплайн");
+		// Bus может быть пуст: некоторые элементы отказывают без ERROR.
+		// Показываем состояние каждого звена — какое не дошло до PLAYING, то и виновник.
+		for (GstElement *element : chain) {
+			GstState state = GST_STATE_NULL, pending = GST_STATE_VOID_PENDING;
+			gst_element_get_state(element, &state, &pending, 0);
+			qWarning() << "Состояние" << GST_ELEMENT_NAME(element) << ":"
+					   << gst_element_state_get_name(state)
+					   << "| pending:" << gst_element_state_get_name(pending);
+		}
+		if (GstBus *bus = gst_element_get_bus(pipeline_)) {
+			while (GstMessage *msg = gst_bus_pop_filtered(bus,
+					 static_cast<GstMessageType>(GST_MESSAGE_ERROR | GST_MESSAGE_WARNING))) {
+				GError *err = nullptr;
+				gchar *debug = nullptr;
+				const bool isError = GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR;
+				if (isError)
+					gst_message_parse_error(msg, &err, &debug);
+				else
+					gst_message_parse_warning(msg, &err, &debug);
+				qWarning() << "GStreamer" << (isError ? "ERROR" : "WARNING")
+						   << "от" << GST_MESSAGE_SRC_NAME(msg) << ":"
+						   << (err ? err->message : "?") << "| debug:" << (debug ? debug : "(нет)");
+				if (isError && err)
+					reason += QStringLiteral("\n%1: %2")
+						.arg(QLatin1StringView(GST_MESSAGE_SRC_NAME(msg)),
+							 QString::fromUtf8(err->message));
+				g_clear_error(&err);
+				g_free(debug);
+				gst_message_unref(msg);
+			}
+			gst_object_unref(bus);
+		}
+		setError(reason);
+		teardown();
+		return;
+	}
 
     if (serverEnabled_) {
         // FEC (RED + ULPFEC) — встроенный механизм webrtcbin; включить до create-offer,
@@ -750,24 +890,28 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name, qui
         g_signal_emit_by_name(webrtc_, "get-transceiver", 0, &transceiver);
         if (transceiver) {
             g_object_set(transceiver,
-                         "fec-type", GST_WEBRTC_FEC_TYPE_ULP_RED,
-                         "fec-percentage", 25u,
-                         nullptr);
+			"fec-type", GST_WEBRTC_FEC_TYPE_ULP_RED,
+			"fec-percentage", 25u,
+			"do-nack", TRUE,   // включает NACK-ретрансмиссию; без неё responder на сервере простаивает
+			nullptr);
             g_object_unref(transceiver);
         }
 
-        signalingConnected_ = false;
-        signalingClosing_ = false;
-        negotiationRequested_ = false;
-        negotiationStarted_ = false;
-        remoteDescriptionSet_ = false;
-        pendingCandidates_.clear();
-
-        QUrl url(serverAddress_.trimmed());
-        if (url.scheme() != QLatin1StringView("ws") && url.scheme() != QLatin1StringView("wss"))
-            url = QUrl(QStringLiteral("ws://") + serverAddress_.trimmed());
-        qInfo() << "Сигналинг: подключаемся к" << url.toString();
-        signaling_->connectToServer(url);
+		// B24: гарантируем наличие свежего экземпляра SignalingClient
+		if (!signaling_) {
+			connectSignaling();
+		}
+		signalingConnected_ = false;
+		signalingClosing_ = false;
+		negotiationRequested_ = false;
+		negotiationStarted_ = false;
+		remoteDescriptionSet_ = false;
+		pendingCandidates_.clear();
+		QUrl url(serverAddress_.trimmed());
+		if (url.scheme() != QLatin1StringView("ws") && url.scheme() != QLatin1StringView("wss"))
+			url = QUrl(QStringLiteral("ws://") + serverAddress_.trimmed());
+		qInfo() << "Сигналинг: подключаемся к" << url.toString();
+		signaling_->connectToServer(url);
     }
 
     setCurrentSource(name);
@@ -830,6 +974,22 @@ QVector<GstElement *> VideoPipeline::createServerStages()
     stages.append(download);
 #endif
 
+    // Барьер системной памяти сразу после источника (Windows: после d3d11download).
+    // pipewiresrc отдаёт downstream-caps как EnumFormat в PipeWire; портал-нода
+    // фиксирована по native-формату. Фиксированные VAMemory-caps кодировщика,
+    // просочившись наверх, дают -22 EINVAL. video/x-raw без memory-фич отсекает
+    // VAMemory/DMABuf; videoscale ниже расширяет size уже в системной памяти.
+    GstElement *sysBarrier = gst_element_factory_make("capsfilter", "sys-caps");
+    if (!sysBarrier) {
+        discard();
+        setError(QStringLiteral("Не удалось создать capsfilter"));
+        return {};
+    }
+    GstCaps *sysCaps = gst_caps_from_string("video/x-raw");
+    g_object_set(sysBarrier, "caps", sysCaps, nullptr);
+    gst_caps_unref(sysCaps);
+    stages.append(sysBarrier);
+
     GstElement *convert = gst_element_factory_make("videoconvert", nullptr);
     if (!convert) {
         discard();
@@ -883,30 +1043,53 @@ QVector<GstElement *> VideoPipeline::createServerStages()
                    || encoderName == QLatin1StringView("mfh265enc");
     const bool isX26x = encoderName == QLatin1StringView("x264enc")
                      || encoderName == QLatin1StringView("x265enc");
-    if (isMF || isX26x) {
-        if (isMF) {
-            GstElement *scale = gst_element_factory_make("videoscale", nullptr);
-            if (!scale) {
-                gst_object_unref(encoder);
-                discard();
-                setError(QStringLiteral("Не удалось создать videoscale"));
-                return {};
-            }
-            stages.append(scale);
-        }
-        GstElement *filter = gst_element_factory_make("capsfilter", nullptr);
-        if (!filter) {
-            gst_object_unref(encoder);
-            discard();
-            setError(QStringLiteral("Не удалось создать capsfilter"));
-            return {};
-        }
-        GstCaps *inputCaps = gst_caps_from_string(
-            isMF ? "video/x-raw,format=NV12" : "video/x-raw,format=I420");
-        g_object_set(filter, "caps", inputCaps, nullptr);
-        gst_caps_unref(inputCaps);
-        stages.append(filter);
-    }
+    // Разрешение: auto = как у источника (без videoscale). Иначе вписываем кадр
+	// в выбранный размер с сохранением пропорций (add-borders — чёрные поля).
+	int targetWidth = 0, targetHeight = 0;
+	if (resolutionChoice_ != QLatin1StringView("auto")) {
+		const auto parts = QStringView(resolutionChoice_).split(u'x');
+		if (parts.size() == 2) {
+			targetWidth = parts[0].toInt();
+			targetHeight = parts[1].toInt();
+		}
+	}
+	const bool hasSize = targetWidth > 0 && targetHeight > 0;
+	if (isMF || isX26x || hasSize) {
+		if (isMF || hasSize) {
+			GstElement *scale = gst_element_factory_make("videoscale", nullptr);
+			if (!scale) {
+				gst_object_unref(encoder);
+				discard();
+				setError(QStringLiteral("Не удалось создать videoscale"));
+				return {};
+			}
+			g_object_set(scale, "add-borders", TRUE, nullptr);
+			stages.append(scale);
+		}
+		GstElement *filter = gst_element_factory_make("capsfilter", nullptr);
+		if (!filter) {
+			gst_object_unref(encoder);
+			discard();
+			setError(QStringLiteral("Не удалось создать capsfilter"));
+			return {};
+		}
+		// Формат фиксируем ВСЕГДА, когда ставим фильтр. Без формата videoscale +
+		// videoconvert уводят NVENC в RGB/Y444 → Main-444 (profile-id=4 в caps
+		// приёма), который d3d11h265dec не принимает → not-negotiated → фатальный
+		// "Internal data stream error". Программные кодировщики ждут I420,
+		// аппаратные (nv/mf/qsv/amf/va) — NV12.
+		const bool isSoftware = isX26x
+			|| encoderName == QLatin1StringView("openh264enc")
+			|| encoderName == QLatin1StringView("svtav1enc");
+		QString capsText = QStringLiteral("video/x-raw");
+		capsText += isSoftware ? QStringLiteral(",format=I420") : QStringLiteral(",format=NV12");
+		if (hasSize)
+			capsText += QStringLiteral(",width=%1,height=%2").arg(targetWidth).arg(targetHeight);
+		GstCaps *inputCaps = gst_caps_from_string(capsText.toUtf8().constData());
+		g_object_set(filter, "caps", inputCaps, nullptr);
+		gst_caps_unref(inputCaps);
+		stages.append(filter);
+	}
     stages.append(encoder);
 
     const char *parserFactory = parserFor(entry->codec);
@@ -930,18 +1113,33 @@ QVector<GstElement *> VideoPipeline::createServerStages()
                      .arg(QLatin1StringView(payloaderFor(entry->codec))));
         return {};
     }
-    g_object_set(pay, "pt", 96u, nullptr);
+    g_object_set(pay, "pt", 96u, "mtu", 1200u, nullptr);
     if (entry->codec != Codec::AV1)
         g_object_set(pay, "config-interval", -1, nullptr);
     stages.append(pay);
 
     if (encoderName == QLatin1StringView("x264enc") || encoderName == QLatin1StringView("x265enc")) {
-        gst_util_set_object_arg(G_OBJECT(encoder), "tune", "zerolatency");
-        gst_util_set_object_arg(G_OBJECT(encoder), "speed-preset", "ultrafast");
-    } else if (encoderName == QLatin1StringView("openh264enc")) {
-        // У openh264enc bitrate в бит/с, а значение по умолчанию рассчитано на 320×240.
-        g_object_set(encoder, "bitrate", 4000000u, nullptr);
-    }
+		gst_util_set_object_arg(G_OBJECT(encoder), "tune", "zerolatency");
+		gst_util_set_object_arg(G_OBJECT(encoder), "speed-preset", "ultrafast");
+	} else if (encoderName.startsWith(QLatin1StringView("nv"))) {
+		// CBR сглаживает IDR-берсты (причина дропа в прошлой итерации).
+		// gop-size 60 ≈ 2 с при 30 fps — ограничивает накопление ошибок декодера.
+		g_object_set(encoder, "gop-size", 60, "zerolatency", TRUE, nullptr);
+		gst_util_set_object_arg(G_OBJECT(encoder), "rc-mode", "cbr");
+		gst_util_set_object_arg(G_OBJECT(encoder), "tune", "ultra-low-latency");
+	}
+	// Битрейт: явный из UI либо эвристика от negotiated caps (probe до set_format).
+	// Хардкода больше нет; единицы per-плагин определяет applyBitrateKbps.
+	if (bitrateKbps_ > 0) {
+		applyBitrateKbps(encoder, static_cast<guint>(bitrateKbps_));
+	} else {
+		GstPad *sinkPad = gst_element_get_static_pad(encoder, "sink");
+		auto *ctx = new BitrateProbeCtx{ encoder, entry->codec };
+		gst_pad_add_probe(sinkPad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
+			onEncoderCapsProbe, ctx,
+			[](gpointer p) { delete static_cast<BitrateProbeCtx *>(p); });
+		gst_object_unref(sinkPad);
+	}
 
     qInfo() << "Отправка: кодек" << codecLabel(entry->codec) << ", кодировщик" << encoderName;
     setCodecChain(QStringLiteral("%1 · %2 → сервер")
@@ -1022,26 +1220,28 @@ void VideoPipeline::onIceCandidate(GstElement *, guint mlineIndex, gchar *candid
 
 void VideoPipeline::onPadAdded(GstElement *, GstPad *pad, gpointer userData)
 {
-    // pad-added приходит и на request-sink пад (sink_%u), созданный при линковке
-    // отправителя с webrtcbin. Приёмный тракт строится только по src-падам.
     if (GST_PAD_DIRECTION(pad) != GST_PAD_SRC)
         return;
     auto *self = static_cast<VideoPipeline *>(userData);
     gst_object_ref(pad);
-    // Эхо-сервер возвращает RTP почти мгновенно. Пока main-thread строит приёмный тракт,
-    // первый буфер иначе уходит в нелинкованный pad: NOT_LINKED поднимается до nicesrc
-    // и basesrc постит фатальный "Internal data stream error". Блокирующая probe держит
-    // буфер до линковки (снимается в buildReceiveChain/teardown).
-    if (self->receiveProbeId_ == 0) {
-        self->receiveProbePad_ = pad;
-        self->receiveProbeId_ =
-            gst_pad_add_probe(pad,
-                              static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BLOCK |
-                                                           GST_PAD_PROBE_TYPE_BUFFER),
-                              onReceiveBlockProbe, nullptr, nullptr);
+    // Эхо-сервер возвращает RTP почти мгновенно. Probe обязан встать СИНХРОННО,
+    // до первого буфера на паду: иначе NOT_LINKED поднимается до nicesrc и
+    // basesrc постит фатальный "Internal data stream error". Перенос установки
+    // в queued-вызов это ломает (проверено). Гонка с teardown закрывается
+    // мьютексом + флагом receiveProbeAllowed_ (B12).
+    {
+        QMutexLocker locker(&self->receiveProbeMutex_);
+        if (self->receiveProbeAllowed_ && self->receiveProbeId_ == 0) {
+            self->receiveProbePad_ = pad;
+            self->receiveProbeId_ =
+                gst_pad_add_probe(pad,
+                    static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BLOCK |
+                    GST_PAD_PROBE_TYPE_BUFFER),
+                    onReceiveBlockProbe, nullptr, nullptr);
+        }
     }
     QMetaObject::invokeMethod(self, [self, pad] { self->handleWebrtcPad(pad); },
-                            Qt::QueuedConnection);
+                              Qt::QueuedConnection);
 }
 
 void VideoPipeline::onOfferCreated(GstPromise *promise, gpointer userData)
@@ -1167,6 +1367,7 @@ GstPadProbeReturn VideoPipeline::onReceiveBlockProbe(GstPad *, GstPadProbeInfo *
 
 void VideoPipeline::clearReceiveProbe()
 {
+    QMutexLocker locker(&receiveProbeMutex_);
     if (receiveProbeId_ != 0 && receiveProbePad_)
         gst_pad_remove_probe(receiveProbePad_, receiveProbeId_);
     receiveProbeId_ = 0;
@@ -1177,10 +1378,11 @@ void VideoPipeline::clearReceiveProbe()
 // RED/ULPFEC webrtcbin распаковывает внутри себя, наружу выходит первичный поток.
 bool VideoPipeline::buildReceiveChain(GstPad *pad)
 {
-    GstCaps *caps = gst_pad_get_current_caps(pad);
-    if (!caps)
-        caps = gst_pad_query_caps(pad, nullptr);
-    if (!caps || gst_caps_is_empty(caps) || gst_caps_is_any(caps)) {
+    // B6: только текущие caps. Фолбэк query_caps отдаёт шаблонные нефиксированные
+	// caps: структура 0 — произвольный кодек из списка, функция возвращает true
+	// и залипает, делая мёртвым путь notify::caps. Нет caps → false → ждём notify.
+	GstCaps *caps = gst_pad_get_current_caps(pad);
+	if (!caps || gst_caps_is_empty(caps) || gst_caps_is_any(caps)) {
         if (caps)
             gst_caps_unref(caps);
         return false;
@@ -1299,12 +1501,23 @@ void VideoPipeline::teardown()
     }
 #endif
 
-    if (signaling_) {
-        signalingClosing_ = true;
-        signaling_->disconnectFromServer();
-    }
+	if (signaling_) {
+		signalingClosing_ = true;
+		// Запоздалый disconnected/error старого сокета придёт уже после старта
+		// нового пайплайна (signalingClosing_ к тому моменту сброшен) и убьёт его.
+		// Отключаем все сигналы старого клиента до закрытия (фикс B24 по AGENTS.md).
+		signaling_->disconnect(this);
+		signaling_->disconnectFromServer();
+		signaling_->deleteLater();
+		signaling_ = nullptr;
+	}
     // Снять блокировку до set_state(NULL): заблокированный потоковый поток иначе
-    // не даст пайплайну остановиться.
+    // не даст пайплайну остановиться. Сначала запрещаем новые probe из
+    // потокового потока (B12), затем снимаем существующий.
+    {
+        QMutexLocker locker(&receiveProbeMutex_);
+        receiveProbeAllowed_ = false;
+    }
     clearReceiveProbe();
     if (pendingPad_) {
         g_signal_handlers_disconnect_by_func(pendingPad_,

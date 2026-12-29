@@ -92,9 +92,47 @@ ApplicationWindow {
 
             Button {
                 text: "Стоп"
-                enabled: videoPipeline.active
+                enabled: videoPipeline.active || videoPipeline.pending
                 onClicked: videoPipeline.stop()
             }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 12
+            visible: videoPipeline.serverEnabled
+
+            Label {
+                text: "Разрешение"
+                color: "#c8ccd2"
+            }
+
+            ComboBox {
+                Layout.preferredWidth: 220
+                model: videoPipeline.resolutionOptions
+                textRole: "label"
+                valueRole: "id"
+                currentIndex: indexOfValue(videoPipeline.resolutionChoice)
+                onActivated: videoPipeline.resolutionChoice = currentValue
+            }
+
+            Label {
+                text: "Битрейт, kbit/s"
+                color: "#c8ccd2"
+            }
+
+            TextField {
+                Layout.preferredWidth: 110
+                placeholderText: "авто"
+                selectByMouse: true
+                color: "#c8ccd2"
+                validator: IntValidator { bottom: 0; top: 100000 }
+                // 0 или пусто — авто (эвристика от разрешения).
+                text: videoPipeline.bitrateKbps > 0 ? String(videoPipeline.bitrateKbps) : ""
+                onEditingFinished: videoPipeline.bitrateKbps = text.length > 0 ? parseInt(text) : 0
+            }
+
+            Item { Layout.fillWidth: true }
         }
     }
 

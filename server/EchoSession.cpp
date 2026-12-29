@@ -1,6 +1,6 @@
 #include "EchoSession.h"
-
 #include <nlohmann/json.hpp>
+#include <rtc/rtcpnackresponder.hpp>
 
 #include <array>
 #include <cstdio>
@@ -119,19 +119,22 @@ void EchoSession::handleOffer(const std::string &sdp)
         rtc::Description::Video answer(videoMid_.empty() ? "video" : videoMid_,
                                        rtc::Description::Direction::SendRecv);
         for (int pt : video->payloadTypes()) {
-            const auto *map = video->rtpMap(pt);
-            if (!map)
-                continue;
-
-            rtc::Description::Media::RtpMap out(pt);
-            out.format = map->format;
-            out.clockRate = map->clockRate;
-            out.fmtps = map->fmtps;
-            for (const auto &fb : map->rtcpFbs) {
-                if (fb != "nack") // NACK/RTX на сервере не реализованы
-                    out.rtcpFbs.push_back(fb);
-            }
-            answer.addRtpMap(out);
+			const auto *map = video->rtpMap(pt);
+			if (!map)
+				continue;
+			// RTX (RFC 4588) не реализуем: ретрансмиссия идёт тем же SSRC/seq через
+			// rtc::RtcpNackResponder. RTX-карты убираем, чтобы webrtcbin не ждал
+			// отдельный RTX-поток и не слал RTX-пробы (лишний трафик в эхо).
+			if (map->format == "rtx")
+				continue;
+			rtc::Description::Media::RtpMap out(pt);
+			out.format = map->format;
+			out.clockRate = map->clockRate;
+			out.fmtps = map->fmtps;
+			// NACK возвращаем: теперь сервер отвечает на запросы ретрансмиссии
+			// (отмена B5 — она была верна, пока ответа на NACK не было).
+			out.rtcpFbs = map->rtcpFbs;
+			answer.addRtpMap(out);
 
             const rtp::Codec codec = rtp::codecFromFormat(map->format);
             if (codec != rtp::Codec::Unknown)
@@ -178,7 +181,12 @@ void EchoSession::handleOffer(const std::string &sdp)
         });
 
         track_ = pc_->addTrack(answer);
-        track_->onOpen([weak] {
+		// NACK-ответчик: хранит отправленные RTP и ретрансмитит их по запросу
+		// приёмника (тем же SSRC/seq). 1024 пакета — несколько секунд истории,
+		// с запасом на RTT и джиттер. Без него потери не восстанавливались и
+		// артефакты копились до следующего IDR (в логе GOP > 4096 пакетов).
+		track_->chainMediaHandler(std::make_shared<rtc::RtcpNackResponder>(1024));
+		track_->onOpen([weak] {
             if (auto self = weak.lock())
                 std::printf("[session %llu] media track open\n",
                             static_cast<unsigned long long>(self->id_));

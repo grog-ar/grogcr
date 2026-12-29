@@ -15,11 +15,11 @@ public:
     size_t currentGopPackets() const { return current_.size(); }
 
 private:
-    static constexpr size_t kMaxPackets = 4096;
-    static constexpr size_t kMaxBytes = 16u * 1024u * 1024u;
-
-    std::vector<std::vector<std::byte>> current_;
-    std::vector<std::vector<std::byte>> completed_;
-    size_t currentBytes_ = 0;
-    bool overflow_ = false;
+	static constexpr size_t kMaxPackets = 4096;
+	static constexpr size_t kMaxBytes = 16u * 1024u * 1024u;
+	std::vector<std::vector<std::byte>> current_;
+	std::vector<std::vector<std::byte>> completed_;
+	size_t currentBytes_ = 0;
+	bool overflow_ = false;
+	bool started_ = false; // B2: true после первого ключевого кадра
 };
