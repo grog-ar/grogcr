@@ -169,7 +169,11 @@ vgcore.*
 .cache/
 .clangd/
 
-# Vendored third-party sources and their build trees
-third_party/
+# Vendored third-party: исходники/сборки GStreamer и собранный плагин игнорируем,
+# но вендоренный nlohmann/json.hpp нужен для сборки сервера — его оставляем.
+third_party/*
+!third_party/nlohmann/
+third_party/nlohmann/*
+!third_party/nlohmann/json.hpp
 
 .qwen/
