@@ -1,0 +1,16 @@
+// Компиляция всех публичных заголовков (замороженный API, CONTRACTS §4).
+#include "grogar/acl.h"
+#include "grogar/audit.h"
+#include "grogar/auth.h"
+#include "grogar/channels.h"
+#include "grogar/db.h"
+#include "grogar/events.h"
+#include "grogar/invites.h"
+#include "grogar/messages.h"
+#include "grogar/perms.h"
+#include "grogar/presence.h"
+#include "grogar/readstate.h"
+#include "grogar/roles.h"
+#include "grogar/schema.h"
+#include "grogar/types.h"
+int main() { return 0; }

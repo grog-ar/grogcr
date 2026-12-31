@@ -15,7 +15,10 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QProcess>
+#include <QProcessEnvironment>
+#include <QUuid>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -221,6 +224,21 @@ void applyBitrateKbps(GstElement *encoder, guint kbps)
     g_object_set(encoder, name, perKilo ? kbps : kbps * 1000u, nullptr);
 }
 
+// C-15: сглаживание IDR-берстов NVENC. Порт VPS (100 Мбит/с) срезает хвост
+// берста: потери идут подряд по 20–30 пакетов, ULPFEC (≤1 пакета на группу)
+// их не закрывает. VBV-буфер ограничивает размер кадра: ~100 мс битрейта,
+// кламп 100..400 kbit (≈12..50 КиБ). strict-gop сдерживает разброс GOP.
+// vbv-buffer-size ставится только при поддержке устройством — guard как в
+// applyBitrateKbps; оба свойства есть в 1.26 (потолок API соблюдён).
+void applyNvencBurstCap(GstElement *encoder, guint kbps)
+{
+    GObjectClass *klass = G_OBJECT_GET_CLASS(encoder);
+    if (g_object_class_find_property(klass, "strict-gop"))
+        g_object_set(encoder, "strict-gop", TRUE, nullptr);
+    if (g_object_class_find_property(klass, "vbv-buffer-size"))
+        g_object_set(encoder, "vbv-buffer-size", qBound(100u, kbps / 10, 400u), nullptr);
+}
+
 // Эвристика автобитрейта: бит на пиксель кадра. 1080p30: H.264 ≈ 6.2 Мбит/с,
 // HEVC ≈ 4.4 Мбит/с (прежний «рабочий» уровень), AV1 ≈ 3.7 Мбит/с.
 // framerate 0/1 (WGC → MF) трактуем как 30 fps. Кламп 300..20000 kbit/s.
@@ -235,6 +253,7 @@ guint autoBitrateKbps(Codec codec, int width, int height, int fpsNum, int fpsDen
 struct BitrateProbeCtx {
     GstElement *encoder; // принадлежит bin, живёт дольше probe
     Codec codec;
+    bool nvenc = false; // C-15: NVENC — ограничить IDR-берст после автобитрейта
 };
 
 // Probe на sink-паде кодировщика: срабатывает ДО обработчика CAPS (set_format),
@@ -255,6 +274,8 @@ GstPadProbeReturn onEncoderCapsProbe(GstPad *, GstPadProbeInfo *info, gpointer u
     if (width > 0 && height > 0) {
         const guint kbps = autoBitrateKbps(ctx->codec, width, height, fpsNum, fpsDen);
         applyBitrateKbps(ctx->encoder, kbps);
+        if (ctx->nvenc)
+            applyNvencBurstCap(ctx->encoder, kbps);
         qInfo() << "Автобитрейт:" << kbps << "kbit/s для" << width << "x" << height;
     }
     return GST_PAD_PROBE_REMOVE;
@@ -573,20 +594,52 @@ void VideoPipeline::startWgcWindow(quint64 hwnd, const QString &name)
     pendingSourceName_ = name;
     wgcHwnd_ = hwnd;
     wgcStderr_.clear();
-    wgcPipeName_ = QStringLiteral("\\\\.\\pipe\\grogar-wgc-%1-%2")
+    wgcStdout_.clear();
+    // B19: pid+counter предсказуемы — чужой процесс мог занять имя раньше
+    // хелпера. Nonce знают только клиент и его дочерний процесс.
+    const QString nonce = QUuid::createUuid().toString(QUuid::Id128).left(16);
+    wgcPipeName_ = QStringLiteral("\\\\.\\pipe\\grogar-wgc-%1-%2-%3")
                        .arg(QCoreApplication::applicationPid())
-                       .arg(++wgcCounter_);
+                       .arg(++wgcCounter_)
+                       .arg(nonce);
     setPendingMessage(QStringLiteral("Запуск захвата окна…"));
     setPending(true);
 
     wgcProcess_ = new QProcess(this);
+    // Хелпер наследует GST_DEBUG_FILE клиента: оба процесса пишут в один файл
+    // (sharing violation 32). Подставляем %p — GStreamer разведёт логи по pid.
+    QProcessEnvironment helperEnv = QProcessEnvironment::systemEnvironment();
+    const QString debugFile = helperEnv.value(QStringLiteral("GST_DEBUG_FILE"));
+    if (!debugFile.isEmpty() && !debugFile.contains(QLatin1StringView("%p"))) {
+        const QFileInfo info(debugFile);
+        const QString suffix = info.completeSuffix();
+        const QString name = info.baseName() + QStringLiteral("-%p")
+            + (suffix.isEmpty() ? QString() : QStringLiteral(".") + suffix);
+        helperEnv.insert(QStringLiteral("GST_DEBUG_FILE"), info.dir().filePath(name));
+    }
+    wgcProcess_->setProcessEnvironment(helperEnv);
     wgcProcess_->setProgram(helperPath);
     wgcProcess_->setArguments({ QString::number(hwnd), wgcPipeName_,
                                 QString::number(QCoreApplication::applicationPid()) });
 
+    // B35: READY — единственный триггер старта (гейт B46), а чанк stdout может
+    // расщепить строку пополам. Копим буфер и сравниваем только целые строки.
     connect(wgcProcess_, &QProcess::readyReadStandardOutput, this, [this] {
-        if (wgcProcess_ && wgcProcess_->readAllStandardOutput().contains("READY"))
-            onWgcReady();
+        if (!wgcProcess_)
+            return;
+        wgcStdout_ += wgcProcess_->readAllStandardOutput();
+        qsizetype end = 0;
+        while ((end = wgcStdout_.indexOf('\n')) >= 0) {
+            const QByteArray line = wgcStdout_.left(end).trimmed();
+            wgcStdout_.remove(0, end + 1);
+            if (line == QByteArrayLiteral("READY")) {
+                onWgcReady(); // может убить хелпер: буфер больше не трогаем
+                return;
+            }
+        }
+        // Предохранитель: без перевода строки буфер не растёт бесконечно.
+        if (wgcStdout_.size() > 64 * 1024)
+            wgcStdout_.clear();
     });
     connect(wgcProcess_, &QProcess::readyReadStandardError, this, [this] {
         if (wgcProcess_)
@@ -627,17 +680,21 @@ void VideoPipeline::onWgcReady()
                  "do-timestamp", TRUE,
                  nullptr);
 
-    // B46: не пускаем пайплайн в фиксацию caps, пока хелпер не отдал реальный
-    // формат. d3d11ipcsrc без caps от IPC-сервера возвращает шаблон пада, и
-    // basesrc фиксирует заглушку 320x240 (gst_d3d11_ipc_src_fixate) — энкодер
-    // настраивается на неё и отказывает на кадрах реального размера. Переводим
-    // источник в READY и один раз запрашиваем caps: этот вызов ждёт CONFIG от
-    // хелпера и кэширует реальные caps в IPC-клиенте, поэтому последующая
-    // negotiation при старте пайплайна уже не может уйти в шаблон. Запрос
-    // однопоточный (пайплайн ещё не собран) — конкурентных caps-query нет.
-    if (gst_element_set_state(source, GST_STATE_READY) == GST_STATE_CHANGE_FAILURE) {
+    // B46/C-11: caps-гейт ДО сборки пайплайна. d3d11ipcsrc — live-источник:
+    // IPC-клиент создаётся в start() при активации пада, то есть на переходе
+    // READY→PAUSED, а НЕ на NULL→READY. В READY клиента ещё нет, и query_caps
+    // мгновенно отдаёт шаблон пада (не fixed) — гейт всегда отказывал. Поэтому
+    // переводим источник в PAUSED: пад активируется, клиент подключается к pipe
+    // хелпера, и query_caps ждёт CONFIG (реальные caps) до connection-timeout.
+    // Live → NO_PREROLL (не FAILURE). Запрос однопоточный (пайплайн не собран).
+    if (gst_element_set_state(source, GST_STATE_PAUSED) == GST_STATE_CHANGE_FAILURE) {
+        if (wgcProcess_)
+            wgcStderr_ += QString::fromUtf8(wgcProcess_->readAllStandardError());
         gst_object_unref(source);
-        setError(QStringLiteral("Не удалось подключиться к хелперу захвата окна"));
+        setError(QStringLiteral("Не удалось подключиться к хелперу захвата окна.\n"
+                                "stderr хелпера: %1")
+                     .arg(wgcStderr_.trimmed().isEmpty()
+                              ? QStringLiteral("(пусто)") : wgcStderr_.trimmed()));
         teardown();
         return;
     }
@@ -646,12 +703,26 @@ void VideoPipeline::onWgcReady()
     if (srcPad)
         gst_object_unref(srcPad);
     const bool haveCaps = caps && gst_caps_is_fixed(caps);
-    if (caps)
+    // Диагностика B46: шаблон пада вместо реальных caps = CONFIG от хелпера не
+    // дошёл (таймаут/обрыв соединения). Показываем caps, pipe и stderr хелпера.
+    QString capsText = QStringLiteral("(null)");
+    if (caps) {
+        gchar *capsStr = gst_caps_to_string(caps);
+        capsText = QString::fromUtf8(capsStr);
+        g_free(capsStr);
         gst_caps_unref(caps);
+    }
     if (!haveCaps) {
+        // Добираем stderr до teardown: после disconnect он уже не придёт.
+        if (wgcProcess_)
+            wgcStderr_ += QString::fromUtf8(wgcProcess_->readAllStandardError());
         gst_element_set_state(source, GST_STATE_NULL);
         gst_object_unref(source);
-        setError(QStringLiteral("Хелпер захвата окна не отдал формат кадров"));
+        setError(QStringLiteral("Хелпер захвата окна не отдал формат кадров.\n"
+                                "pipe: %1\ncaps: %2\nstderr хелпера: %3")
+                     .arg(wgcPipeName_, capsText,
+                          wgcStderr_.trimmed().isEmpty()
+                              ? QStringLiteral("(пусто)") : wgcStderr_.trimmed()));
         teardown();
         return;
     }
@@ -854,7 +925,8 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name, qui
             return;
         }
         // Джиттер-буфер живёт внутри webrtcbin (rtpjitterbuffer), задержка — его latency.
-        // 100 мс мало для NACK через WAN: запрос+повтор должны успеть в окно буфера.
+        // 100 мс — решение пользователя, не повышать. При WAN-RTT больше окна
+        // буфера повтор по NACK не успевает: потери закрывает FEC 25%, а не задержка.
 		g_object_set(webrtc_, "latency", 100u, nullptr);
         g_signal_connect(webrtc_, "on-negotiation-needed", G_CALLBACK(onNegotiationNeeded), this);
         g_signal_connect(webrtc_, "on-ice-candidate", G_CALLBACK(onIceCandidate), this);
@@ -1159,43 +1231,48 @@ QVector<GstElement *> VideoPipeline::createServerStages()
 			targetHeight = parts[1].toInt();
 		}
 	}
+	
+	
 	const bool hasSize = targetWidth > 0 && targetHeight > 0;
-	if (isMF || isX26x || hasSize) {
-		if (isMF || hasSize) {
-			GstElement *scale = gst_element_factory_make("videoscale", nullptr);
-			if (!scale) {
-				gst_object_unref(encoder);
-				discard();
-				setError(QStringLiteral("Не удалось создать videoscale"));
-				return {};
-			}
-			g_object_set(scale, "add-borders", TRUE, nullptr);
-			stages.append(scale);
-		}
-		GstElement *filter = gst_element_factory_make("capsfilter", nullptr);
-		if (!filter) {
+	// B45: фильтр формата ставим ВСЕГДА в сетевом режиме. При NVENC + «авто»
+	// без фильтра вход кодировщика не фиксирован: videoconvert выбирает первый
+	// общий формат (RGB/Y444) → Main-444 → аппаратный декодер не принимает.
+	// videoscale нужен только MF (чётные размеры) и при явном пресете размера.
+	if (isMF || hasSize) {
+		GstElement *scale = gst_element_factory_make("videoscale", nullptr);
+		if (!scale) {
 			gst_object_unref(encoder);
 			discard();
-			setError(QStringLiteral("Не удалось создать capsfilter"));
+			setError(QStringLiteral("Не удалось создать videoscale"));
 			return {};
 		}
-		// Формат фиксируем ВСЕГДА, когда ставим фильтр. Без формата videoscale +
-		// videoconvert уводят NVENC в RGB/Y444 → Main-444 (profile-id=4 в caps
-		// приёма), который d3d11h265dec не принимает → not-negotiated → фатальный
-		// "Internal data stream error". Программные кодировщики ждут I420,
-		// аппаратные (nv/mf/qsv/amf/va) — NV12.
-		const bool isSoftware = isX26x
-			|| encoderName == QLatin1StringView("openh264enc")
-			|| encoderName == QLatin1StringView("svtav1enc");
-		QString capsText = QStringLiteral("video/x-raw");
-		capsText += isSoftware ? QStringLiteral(",format=I420") : QStringLiteral(",format=NV12");
-		if (hasSize)
-			capsText += QStringLiteral(",width=%1,height=%2").arg(targetWidth).arg(targetHeight);
-		GstCaps *inputCaps = gst_caps_from_string(capsText.toUtf8().constData());
-		g_object_set(filter, "caps", inputCaps, nullptr);
-		gst_caps_unref(inputCaps);
-		stages.append(filter);
+		g_object_set(scale, "add-borders", TRUE, nullptr);
+		stages.append(scale);
 	}
+	GstElement *filter = gst_element_factory_make("capsfilter", nullptr);
+	if (!filter) {
+		gst_object_unref(encoder);
+		discard();
+		setError(QStringLiteral("Не удалось создать capsfilter"));
+		return {};
+	}
+	// Формат фиксируем ВСЕГДА: без него videoscale + videoconvert уводят
+	// NVENC в RGB/Y444 → Main-444 (profile-id=4 в caps приёма), который
+	// d3d11h265dec не принимает → not-negotiated → фатальный "Internal data
+	// stream error". Программные ждут I420, аппаратные (nv/mf/qsv/amf/va) — NV12.
+	const bool isSoftware = isX26x
+		|| encoderName == QLatin1StringView("openh264enc")
+		|| encoderName == QLatin1StringView("svtav1enc");
+	QString capsText = QStringLiteral("video/x-raw");
+	capsText += isSoftware ? QStringLiteral(",format=I420") : QStringLiteral(",format=NV12");
+	if (hasSize)
+		capsText += QStringLiteral(",width=%1,height=%2").arg(targetWidth).arg(targetHeight);
+	GstCaps *inputCaps = gst_caps_from_string(capsText.toUtf8().constData());
+	g_object_set(filter, "caps", inputCaps, nullptr);
+	gst_caps_unref(inputCaps);
+	stages.append(filter);
+	
+	
     stages.append(encoder);
 
     const char *parserFactory = parserFor(entry->codec);
@@ -1238,9 +1315,12 @@ QVector<GstElement *> VideoPipeline::createServerStages()
 	// Хардкода больше нет; единицы per-плагин определяет applyBitrateKbps.
 	if (bitrateKbps_ > 0) {
 		applyBitrateKbps(encoder, static_cast<guint>(bitrateKbps_));
+		if (encoderName.startsWith(QLatin1StringView("nv")))
+			applyNvencBurstCap(encoder, static_cast<guint>(bitrateKbps_));
 	} else {
 		GstPad *sinkPad = gst_element_get_static_pad(encoder, "sink");
-		auto *ctx = new BitrateProbeCtx{ encoder, entry->codec };
+		auto *ctx = new BitrateProbeCtx{ encoder, entry->codec,
+			encoderName.startsWith(QLatin1StringView("nv")) };
 		gst_pad_add_probe(sinkPad, GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM,
 			onEncoderCapsProbe, ctx,
 			[](gpointer p) { delete static_cast<BitrateProbeCtx *>(p); });

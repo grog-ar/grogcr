@@ -1,0 +1,5 @@
+// Сгенерировано CMake из core/src/schema.sql — НЕ править вручную.
+namespace grogar {
+extern const char kSchemaSql[];
+const char kSchemaSql[] = R"SQL(@GROGAR_SCHEMA_SQL@)SQL";
+}

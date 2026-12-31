@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QByteArray>
 #include <QObject>
 #include <QPointer>
 #include <QQuickItem>
@@ -188,6 +189,8 @@ private:
     QProcess *wgcProcess_ = nullptr;
     QString wgcPipeName_;
     QString wgcStderr_;
+    // B35: остаток неполной строки stdout хелпера между чанками.
+    QByteArray wgcStdout_;
     QTimer wgcWindowTimer_;
     quint64 wgcHwnd_ = 0;
     int wgcCounter_ = 0;

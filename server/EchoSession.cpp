@@ -1,8 +1,12 @@
 #include "EchoSession.h"
+#include "JsonGuard.h"
+#include "RetireQueue.h"
 #include <nlohmann/json.hpp>
 #include <rtc/rtcpnackresponder.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdio>
 #include <random>
 #include <utility>
@@ -25,6 +29,16 @@ constexpr auto kOfferDeadline = std::chrono::seconds(10);
 constexpr uint16_t kIcePortRangeBegin = 50000;
 constexpr uint16_t kIcePortRangeEnd = 50100;
 
+// B16: encoding-name в SDP регистронезависим; webrtcbin присылает "RED"/"ULPFEC".
+std::string toLower(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s)
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    return out;
+}
+
 void putBe32(std::byte *out, uint32_t value)
 {
     out[0] = std::byte(value >> 24);
@@ -43,6 +57,16 @@ EchoSession::EchoSession(uint64_t id, std::shared_ptr<rtc::WebSocket> ws, std::s
     serverSsrc_ = rd();
     if (serverSsrc_ == 0)
         serverSsrc_ = 1;
+}
+
+// B25: сессия может уничтожаться на потоке библиотеки (erase из onClosed_ вне
+// снапшота главного цикла). После close() pc_/track_ пусты; если нет — в очередь.
+// ws_ тоже: ~WebSocket на потоке библиотеки — тот же класс риска.
+EchoSession::~EchoSession()
+{
+    retire::push(std::move(track_));
+    retire::push(std::move(pc_));
+    retire::push(std::move(ws_));
 }
 
 void EchoSession::start()
@@ -91,19 +115,13 @@ void EchoSession::onWsMessage(const std::string &text)
 		close();
 		return;
 	}
-	// Грубая оценка глубины без разбора строк: скобки внутри строк дают ложный
-	// плюс, но последствие — только разрыв соединения, не пропуск атаки.
-	int depth = 0;
-	for (char c : text) {
-		if (c == '{' || c == '[') {
-			if (++depth > kMaxJsonDepth) {
-				sendError("JSON too deep");
-				close();
-				return;
-			}
-		} else if (c == '}' || c == ']') {
-			--depth;
-		}
+	// B47: точная глубина через SAX — скобки внутри строк не считаются.
+	// Грубый счётчик обходился закрывающими скобками в строках (ложный МИНУС).
+	// Порядок B9 сохранён: size → depth → rate → parse; текст ошибки тот же.
+	if (jsonguard::depthExceeded(text, kMaxJsonDepth)) {
+		sendError("JSON too deep");
+		close();
+		return;
 	}
 	const auto now = std::chrono::steady_clock::now();
 	if (now - rateWindowStart_ >= std::chrono::seconds(1)) {
@@ -136,17 +154,35 @@ void EchoSession::onWsMessage(const std::string &text)
     if (type == "offer") {
         handleOffer(str("sdp"));
     } else if (type == "candidate") {
-        handleCandidate(str("candidate"), str("mid"));
+        // B26: mlineIndex опционален (совместимость со старыми клиентами);
+        // если присутствует — обязан быть целым числом.
+        std::optional<int> mlineIndex;
+        if (const auto it = msg.find("mlineIndex"); it != msg.end() && !it->is_null()) {
+            if (!it->is_number_integer()) {
+                sendError("invalid mlineIndex");
+                return;
+            }
+            mlineIndex = it->get<int>();
+        }
+        handleCandidate(str("candidate"), str("mid"), mlineIndex);
     }
     // Неизвестные типы игнорируются: протокол расширяется под комнаты/стримы.
 }
 
 void EchoSession::handleOffer(const std::string &sdp)
 {
-    std::lock_guard lock(mutex_);
-    if (closed_ || pc_)
-        return;
+    {
+        std::lock_guard lock(mutex_);
+        if (closed_ || pc_)
+            return;
+    }
 
+    // B7: построение PC и setRemoteDescription — ВНЕ mutex_. Синхронный
+    // onStateChange(Failed/Closed) из libdatachannel зовёт close(), который берёт
+    // тот же лок — под локом был дедлок. Поля сессии (videoMid_, codecs_, …) до
+    // публикации трогает только WS-поток; медиапоток гейтится track_ под локом.
+    std::shared_ptr<rtc::PeerConnection> pc;
+    std::shared_ptr<rtc::Track> track;
     try {
         rtc::Description offer(sdp, "offer");
 
@@ -156,6 +192,7 @@ void EchoSession::handleOffer(const std::string &sdp)
             if (auto *media = std::get_if<rtc::Description::Media *>(&entry);
                 media && (*media)->type() == "video") {
                 video = *media;
+                videoMLineIndex_ = i; // B26
                 break;
             }
         }
@@ -170,30 +207,43 @@ void EchoSession::handleOffer(const std::string &sdp)
         rtc::Description::Video answer(videoMid_.empty() ? "video" : videoMid_,
                                        rtc::Description::Direction::SendRecv);
         for (int pt : video->payloadTypes()) {
-			const auto *map = video->rtpMap(pt);
-			if (!map)
-				continue;
-			// RTX (RFC 4588) не реализуем: ретрансмиссия идёт тем же SSRC/seq через
-			// rtc::RtcpNackResponder. RTX-карты убираем, чтобы webrtcbin не ждал
-			// отдельный RTX-поток и не слал RTX-пробы (лишний трафик в эхо).
-			if (map->format == "rtx")
-				continue;
-			rtc::Description::Media::RtpMap out(pt);
-			out.format = map->format;
-			out.clockRate = map->clockRate;
-			out.fmtps = map->fmtps;
-			// NACK возвращаем: теперь сервер отвечает на запросы ретрансмиссии
-			// (отмена B5 — она была верна, пока ответа на NACK не было).
-			out.rtcpFbs = map->rtcpFbs;
-			answer.addRtpMap(out);
+            const auto *map = video->rtpMap(pt);
+            if (!map)
+                continue;
+            // RTX (RFC 4588) не реализуем: ретрансмиссия идёт тем же SSRC/seq через
+            // rtc::RtcpNackResponder. RTX-карты убираем, чтобы webrtcbin не ждал
+            // отдельный RTX-поток и не слал RTX-пробы (лишний трафик в эхо).
+            // B16: сравниваем в нижнем регистре; в answer формат отдаём как в offer.
+            const std::string format = toLower(map->format);
+            if (format == "rtx")
+                continue;
+            rtc::Description::Media::RtpMap out(pt);
+            out.format = map->format;
+            out.clockRate = map->clockRate;
+            out.fmtps = map->fmtps;
+            // NACK возвращаем: теперь сервер отвечает на запросы ретрансмиссии
+            // (отмена B5 — она была верна, пока ответа на NACK не было).
+            out.rtcpFbs = map->rtcpFbs;
+            answer.addRtpMap(out);
 
-            const rtp::Codec codec = rtp::codecFromFormat(map->format);
+            const rtp::Codec codec = rtp::codecFromFormat(format);
             if (codec != rtp::Codec::Unknown)
                 codecs_[pt] = codec;
-            else if (map->format == "red")
+            else if (format == "red")
                 redPt_ = pt;
-            else if (map->format == "ulpfec")
+            else if (format == "ulpfec")
                 ulpfecPt_ = pt;
+        }
+        // B17: исключаем коллизию с исходящими SSRC клиента, объявленными в offer
+        // (a=ssrc). Реролл ДО addSSRC — в answer уйдёт уже неконфликтный SSRC.
+        const auto offerSsrcs = video->getSSRCs();
+        if (std::find(offerSsrcs.begin(), offerSsrcs.end(), serverSsrc_) != offerSsrcs.end()) {
+            std::random_device rd;
+            do {
+                serverSsrc_ = rd();
+            } while (serverSsrc_ == 0 ||
+                     std::find(offerSsrcs.begin(), offerSsrcs.end(), serverSsrc_) !=
+                         offerSsrcs.end());
         }
         answer.addSSRC(serverSsrc_, "grogar-echo", "grogar-echo echo-video", "echo-video");
 
@@ -201,16 +251,16 @@ void EchoSession::handleOffer(const std::string &sdp)
         rtc::Configuration config;
         config.portRangeBegin = kIcePortRangeBegin;
         config.portRangeEnd = kIcePortRangeEnd;
-        pc_ = std::make_shared<rtc::PeerConnection>(config);
+        pc = std::make_shared<rtc::PeerConnection>(config);
 
         auto weak = weak_from_this();
-        pc_->onLocalDescription([weak](rtc::Description description) {
+        pc->onLocalDescription([weak](rtc::Description description) {
             if (auto self = weak.lock()) {
                 const json msg{ { "type", "answer" }, { "sdp", std::string(description) } };
                 self->sendText(msg.dump());
             }
         });
-        pc_->onLocalCandidate([weak](rtc::Candidate candidate) {
+        pc->onLocalCandidate([weak](rtc::Candidate candidate) {
             if (auto self = weak.lock()) {
                 if (!self->announceIp_.empty())
                     candidate.changeAddress(self->announceIp_);
@@ -221,7 +271,7 @@ void EchoSession::handleOffer(const std::string &sdp)
                 self->sendText(msg.dump());
             }
         });
-        pc_->onStateChange([weak](rtc::PeerConnection::State state) {
+        pc->onStateChange([weak](rtc::PeerConnection::State state) {
             if (auto self = weak.lock()) {
                 std::printf("[session %llu] PeerConnection state: %d\n",
                             static_cast<unsigned long long>(self->id_), static_cast<int>(state));
@@ -231,49 +281,90 @@ void EchoSession::handleOffer(const std::string &sdp)
             }
         });
 
-        track_ = pc_->addTrack(answer);
-		// NACK-ответчик: хранит отправленные RTP и ретрансмитит их по запросу
-		// приёмника (тем же SSRC/seq). 1024 пакета — несколько секунд истории,
-		// с запасом на RTT и джиттер. Без него потери не восстанавливались и
-		// артефакты копились до следующего IDR (в логе GOP > 4096 пакетов).
-		track_->chainMediaHandler(std::make_shared<rtc::RtcpNackResponder>(1024));
-		track_->onOpen([weak] {
+        track = pc->addTrack(answer);
+        // NACK-ответчик: хранит отправленные RTP и ретрансмитит их по запросу
+        // приёмника (тем же SSRC/seq). 1024 пакета — несколько секунд истории,
+        // с запасом на RTT и джиттер. Без него потери не восстанавливались и
+        // артефакты копились до следующего IDR (в логе GOP > 4096 пакетов).
+        track->chainMediaHandler(std::make_shared<rtc::RtcpNackResponder>(1024));
+        track->onOpen([weak] {
             if (auto self = weak.lock())
                 std::printf("[session %llu] media track open\n",
                             static_cast<unsigned long long>(self->id_));
         });
         // Без депакетайзера onMessage отдаёт сырые RTP/RTCP после SRTP.
-        track_->onMessage(
+        track->onMessage(
             [weak](rtc::binary data) {
                 if (auto self = weak.lock())
                     self->onTrackMessage(std::move(data));
             },
             [](std::string) {});
-        track_->onClosed([weak] {
+        track->onClosed([weak] {
             if (auto self = weak.lock())
                 self->close();
         });
 
         // Авто-негоциация libdatachannel: remote offer → локальный answer.
-        pc_->setRemoteDescription(std::move(offer));
+        pc->setRemoteDescription(std::move(offer));
     } catch (const std::exception &e) {
         std::fprintf(stderr, "[session %llu] offer failed: %s\n",
                      static_cast<unsigned long long>(id_), e.what());
         sendError(std::string("offer failed: ") + e.what());
+        // B25: локальные PC/Track не публикуем и не роняем на WS-потоке.
+        retire::push(std::move(track));
+        retire::push(std::move(pc));
+        return;
+    }
+
+    // B7: публикация под локом с повторной проверкой — close() мог пройти,
+    // пока PC собирался вне лока (обрыв WS, дедлайн offer, синхронный Failed).
+    bool published = false;
+    {
+        std::lock_guard lock(mutex_);
+        if (!closed_) {
+            pc_ = std::move(pc);
+            track_ = std::move(track);
+            published = true;
+        }
+    }
+    if (!published) {
+        if (track)
+            track->close();
+        if (pc)
+            pc->close();
+        retire::push(std::move(track));
+        retire::push(std::move(pc));
     }
 }
 
-void EchoSession::handleCandidate(const std::string &candidate, const std::string &mid)
+void EchoSession::handleCandidate(const std::string &candidate, const std::string &mid,
+                                  std::optional<int> mlineIndex)
 {
-    std::lock_guard lock(mutex_);
-    if (!pc_ || candidate.empty())
-        return;
+    std::shared_ptr<rtc::PeerConnection> pc;
+    {
+        std::lock_guard lock(mutex_);
+        if (closed_ || !pc_ || candidate.empty())
+            return;
+        // B26: единственный видеотрек живёт на videoMLineIndex_; чужой индекс —
+        // мусор (сканер/битый клиент), игнорируем с логом, соединение не рвём.
+        if (mlineIndex && *mlineIndex != videoMLineIndex_) {
+            std::fprintf(stderr, "[session %llu] candidate mlineIndex %d != video %d, ignored\n",
+                         static_cast<unsigned long long>(id_), *mlineIndex, videoMLineIndex_);
+            return;
+        }
+        pc = pc_; // сильная ссылка на время вызова вне лока
+    }
+    // B7: addRemoteCandidate вне mutex_ — синхронные колбэки не упрутся в лок.
+    // videoMid_ читается без лока: писатель — handleOffer, тот же WS-поток.
     try {
-        pc_->addRemoteCandidate(rtc::Candidate(candidate, mid.empty() ? videoMid_ : mid));
+        pc->addRemoteCandidate(rtc::Candidate(candidate, mid.empty() ? videoMid_ : mid));
     } catch (const std::exception &e) {
         std::fprintf(stderr, "[session %llu] candidate failed: %s\n",
                      static_cast<unsigned long long>(id_), e.what());
     }
+    // B25: не гарантируем, что эта ссылка не последняя (close() мог отставиться
+    // в очередь, а дренаж — пройти) — умирает тоже через очередь.
+    retire::push(std::move(pc));
 }
 
 void EchoSession::sendText(const std::string &text)
@@ -314,19 +405,30 @@ void EchoSession::close()
     if (pc)
         pc->close();
     ws_->close();
+    // B25: последние ссылки на PC/Track могли бы умереть здесь, на потоке
+    // библиотеки — передаём в очередь (дренаж в главном цикле). Track раньше PC.
+    // ws_ НЕ выносим: sendText зовётся из in-flight колбэков без лока.
+    retire::push(std::move(track));
+    retire::push(std::move(pc));
     if (onClosed_)
         onClosed_(id_);
 }
 
 void EchoSession::onTrackMessage(rtc::binary data)
 {
-    std::lock_guard lock(mutex_);
-    if (closed_ || !track_)
-        return;
-    if (rtp::isRtcp(data))
-        handleRtcp(data);
-    else
-        handleRtp(data);
+    {
+        std::lock_guard lock(mutex_);
+        if (closed_ || !track_)
+            return;
+        if (rtp::isRtcp(data))
+            handleRtcp(data);
+        else
+            handleRtp(data);
+        if (!ssrcCollision_)
+            return;
+    }
+    // B17: закрытие строго вне mutex_ (инвариант close()).
+    close();
 }
 
 void EchoSession::handleRtp(rtc::binary &data)
@@ -335,6 +437,14 @@ void EchoSession::handleRtp(rtc::binary &data)
 	if (packet.size() < rtp::kHeaderSize)
 		return;
 	if (!clientSsrc_) {
+		// B17: бэкстоп к рероллу в handleOffer — SSRC мог быть не объявлен в offer.
+		// Коллизия ломает эхо; close() под mutex_ нельзя — флаг, закроет onTrackMessage.
+		if (rtp::ssrc(packet) == serverSsrc_) {
+			std::fprintf(stderr, "[session %llu] client SSRC collides with server SSRC\n",
+			             static_cast<unsigned long long>(id_));
+			ssrcCollision_ = true;
+			return;
+		}
 		clientSsrc_ = rtp::ssrc(packet);
 		// Свежий IDR в начале кэша: первый GOP может начаться не с ключевого кадра.
 		requestKeyframe();

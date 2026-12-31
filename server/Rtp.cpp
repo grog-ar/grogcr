@@ -52,8 +52,9 @@ bool h265Keyframe(std::span<const std::byte> payload)
     if (payload.empty())
         return false;
     const auto irap = [](uint8_t nalType) {
-        // IDR_W_RADL, IDR_N_LP, CRA_BL — точки начала декодирования.
-        return nalType == 19 || nalType == 20 || nalType == 21;
+        // B18: полный диапазон IRAP VCL — BLA 16–18, IDR 19–20, CRA 21.
+        // BLA (Broken Link Access) тоже точка старта декодирования; раньше терялась.
+        return nalType >= 16 && nalType <= 21;
     };
     const uint8_t nal = (u8(payload[0]) >> 1) & 0x3F;
     if (irap(nal))
@@ -76,10 +77,75 @@ bool h265Keyframe(std::span<const std::byte> payload)
     return false;
 }
 
+// B18: leb128 (AV1 §4.10.5) — до 8 байт, по 7 бит, little-endian. false при
+// усечении/переполнении 32 бит; pos сдвигается за прочитанное поле.
+bool readLeb128(std::span<const std::byte> data, size_t &pos, uint32_t &out)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (pos >= data.size())
+            return false;
+        const uint8_t b = u8(data[pos++]);
+        v |= static_cast<uint64_t>(b & 0x7F) << (7 * i);
+        if ((b & 0x80) == 0) {
+            if (v > 0xFFFFFFFFull)
+                return false;
+            out = static_cast<uint32_t>(v);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool av1Keyframe(std::span<const std::byte> payload)
 {
-    // Заголовок агрегации AV1 RTP: бит N — первый пакет новой coded video sequence.
-    return !payload.empty() && (u8(payload[0]) & 0x08) != 0;
+    if (payload.empty())
+        return false;
+    const uint8_t agg = u8(payload[0]);
+    // Z=1: первый OBU — продолжение фрагмента прошлого пакета, не точка старта.
+    if (agg & 0x80)
+        return false;
+    // N=1: первый пакет новой coded video sequence (ключевой кадр + sequence
+    // header) — достаточная точка старта для быстрого старта подписчика из кэша.
+    if (agg & 0x08)
+        return true;
+    // B18: N=0 не значит «не ключевой»: пакет может нести OBU_SEQUENCE_HEADER
+    // (type 1) без смены последовательности. Ищем его среди OBU-элементов.
+    // Раскладка |Z|Y|W|N|-|-|-|: W — биты 4–5. W=0 — каждый элемент с длиной
+    // (leb128), идём до конца; W=1..3 — ровно W элементов, последний без длины.
+    const int w = (agg >> 4) & 0x03;
+    size_t pos = 1;
+    const auto seqHeaderAt = [&](size_t at) {
+        return at < payload.size() && ((u8(payload[at]) >> 3) & 0x0F) == 1;
+    };
+    if (w > 0) {
+        for (int i = 0; i < w; ++i) {
+            uint32_t len = 0;
+            if (i + 1 < w) {
+                if (!readLeb128(payload, pos, len))
+                    return false;
+            } else {
+                len = static_cast<uint32_t>(payload.size() - pos);
+            }
+            if (seqHeaderAt(pos))
+                return true;
+            if (len > payload.size() - pos)
+                return false;
+            pos += len;
+        }
+    } else {
+        while (pos < payload.size()) {
+            uint32_t len = 0;
+            if (!readLeb128(payload, pos, len))
+                return false;
+            if (seqHeaderAt(pos))
+                return true;
+            if (len > payload.size() - pos)
+                return false;
+            pos += len;
+        }
+    }
+    return false;
 }
 
 } // namespace

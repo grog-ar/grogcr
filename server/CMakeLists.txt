@@ -17,10 +17,11 @@ add_executable(GrogarServer
     EchoSession.cpp
     GopCache.h
     GopCache.cpp
+    RetireQueue.h
+    RetireQueue.cpp
     Rtp.h
     Rtp.cpp
 )
-
 # nlohmann/json — вендоренный single-header (third_party/nlohmann/json.hpp).
 target_include_directories(GrogarServer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
 
@@ -29,3 +30,17 @@ target_link_libraries(GrogarServer PRIVATE
     LibDataChannel::LibDataChannel
     Threads::Threads
 )
+
+# --- Юнит-тесты (assert + CTest, без внешних фреймворков) ---
+# Таргеты тестов не линкуют libdatachannel: проверяется чистая логика.
+enable_testing()
+
+add_executable(test_json_depth test/test_json_depth.cpp JsonGuard.h)
+target_include_directories(test_json_depth PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
+add_test(NAME json_depth COMMAND test_json_depth)
+
+add_executable(test_rtp test/test_rtp.cpp Rtp.h Rtp.cpp)
+add_test(NAME rtp COMMAND test_rtp)
+
+add_executable(test_gopcache test/test_gopcache.cpp GopCache.h GopCache.cpp)
+add_test(NAME gopcache COMMAND test_gopcache)

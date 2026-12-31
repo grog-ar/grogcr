@@ -35,8 +35,16 @@ async def probe(name, action, expected, timeout=15):
 async def flood(ws):
     for _ in range(200):
         await ws.send("{}")
+async def depth_bypass(ws):
+    # B47-репро (AGENTS «Как проверять»): строка из '}' маскировала вложенность
+    # грубым счётчиком. Валидный JSON ≤16 КиБ, реальная глубина 40 — сервер обязан
+    # прислать error и закрыть. На СТАРОМ сервере проба печатает «ПЛОХО» = обход.
+    payload = '{"s":"' + "}" * 6000 + '","a":' + "[" * 40 + "0" + "]" * 40 + "}"
+    assert len(payload) <= 16 * 1024
+    await ws.send(payload)
 async def main():
     await probe("idle", lambda ws: asyncio.sleep(0), None)  # ~10 с, error не шлётся
     await probe("size", lambda ws: ws.send("x" * 100_000), "message too large")
     await probe("rate", flood, "message rate exceeded")
+    await probe("depth", depth_bypass, "JSON too deep")
 asyncio.run(main())

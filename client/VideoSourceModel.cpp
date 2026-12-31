@@ -61,6 +61,11 @@ BOOL CALLBACK appendWindow(HWND window, LPARAM user)
     if (!IsWindowVisible(window))
         return TRUE;
 
+    // B33: свёрнутое окно кадров не отдаёт — выбор такого пункта даёт лишь
+    // ошибку по таймауту хелпера. В список не берём.
+    if (IsIconic(window))
+        return TRUE;
+
     wchar_t className[64]{};
     GetClassNameW(window, className, 64);
     if (wcscmp(className, L"Progman") == 0 || wcscmp(className, L"WorkerW") == 0

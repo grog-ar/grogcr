@@ -12,9 +12,9 @@ BUILD_DIR="${BUILD_DIR:-client/build-clang64-release}"
 JOBS="${JOBS:-$(nproc)}"
 LTO="${LTO:-0}"
 # qml6d3d11sink в пакетах MSYS2 нет — без него видео на Windows не работает.
-if [[ ! -f "$ROOT/third_party/qt6d3d11/libgstqt6d3d11.dll" ]]; then
-  "$ROOT/tools/build_qt6d3d11_plugin.sh"
-fi
+# Скрипт сам проверяет кэш и ABI-штамп (B38): после pacman -Syu с новым Qt
+# плагин пересобирается, при актуальном кэше выходит сразу.
+"$ROOT/tools/build_qt6d3d11_plugin.sh"
 EXTRA=()
 if [[ "$LTO" == "1" ]]; then
   EXTRA=(-DCMAKE_CXX_FLAGS=-flto=thin -DCMAKE_EXE_LINKER_FLAGS=-flto=thin)

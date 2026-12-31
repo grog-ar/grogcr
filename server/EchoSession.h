@@ -22,17 +22,24 @@ class EchoSession : public std::enable_shared_from_this<EchoSession>
 public:
     EchoSession(uint64_t id, std::shared_ptr<rtc::WebSocket> ws, std::string announceIp,
                 std::function<void(uint64_t)> onClosed);
+    // B25: определён в .cpp — остатки PC/Track/WS уходят в retire-очередь.
+    ~EchoSession();
     void start();
 	// B9: зовётся из главного цикла сервера; закрывает сессию, не приславшую offer к дедлайну.
 	void expireIfStale(std::chrono::steady_clock::time_point now);
+	// B27: штатное закрытие из главного цикла (graceful shutdown). Вызывающий
+	// держит сильную ссылку; close() идемпотентен и зовётся вне mutex_.
+	void close();
 private:
     void onWsMessage(const std::string &text);
     void handleOffer(const std::string &sdp);
-    void handleCandidate(const std::string &candidate, const std::string &mid);
+    void handleCandidate(const std::string &candidate, const std::string &mid,
+                         std::optional<int> mlineIndex);
     void sendText(const std::string &text);
+	
     void sendError(const std::string &message);
-    void close();
     void onTrackMessage(rtc::binary data);
+	
     void handleRtp(rtc::binary &data);
     void handleRtcp(const rtc::binary &data);
     void requestKeyframe();
@@ -48,6 +55,8 @@ private:
     uint32_t serverSsrc_ = 0;
     std::optional<uint32_t> clientSsrc_;
     std::string videoMid_;
+    int videoMLineIndex_ = 0; // B26: индекс video m-line в offer — для валидации кандидатов
+    bool ssrcCollision_ = false; // B17: запрос закрытия из медиапотока (close() вне лока)
     std::map<int, rtp::Codec> codecs_;
     int redPt_ = -1;
     int ulpfecPt_ = -1;

@@ -1,58 +1,69 @@
 AGENT_CLIENT.md — агент «Клиент: надёжность + распил VideoPipeline» (префикс C-)
+База: ff2dcfb2dccf · ветка agent/client · обновлено 2027-01-01
+Статус: этап A; C-1…C-6, C-10, C-11 применены и подтверждены прогоном;
+артефакты транспортные (LAN чистый); природа потерь уточняется (reorder vs late).
 
-Миссия: закрыть клиентские остатки ревизии 10 и распилить god-object
-VideoPipeline.cpp на модули БЕЗ изменения поведения и QML-API (CONTRACTS §5).
-Единственный владелец client/** (кроме client/chat/**).
+Сделано [Ф] (подтверждено прогоном пользователя, Windows MSYS2 CLANG64)
+- C-1/B45: capsfilter формата ВСЕГДА в сетевом режиме; profile-id=1 (Main).
+- C-2/B35: буфер stdout хелпера до '\n', READY по целой строке.
+- C-3: env хелпера явно, GST_DEBUG_FILE с %p — sharing violation 32 устранён.
+- C-4: комментарий над latency=100 приведён в соответствие; значение не тронуто.
+- C-5/B19: nonce QUuid в имени pipe. C-6/B33: IsIconic-фильтр.
+- C-10: диагностика caps-гейта (stderr/caps/pipe в тексте ошибки).
+- C-11/B46: caps-гейт в PAUSED вместо READY; окно стартует, реальный размер.
 
-Читать: AGENTS.md целиком (особенно клиентские разделы, инварианты,
-опровергнутые гипотезы, «признано корректным»), CONTRACTS §0/§1/§5,
-Спецификация §15, §19. Файлы: client/* целиком.
+Находки
+- C-12 [Ф/П] P2 — артефакты экрана И окна = транспорт через WAN (LAN чистый
+  у обоих, в т.ч. на «авто»). Порт VPS 100 Мбит/с подтверждён; дома 500/500.
+  IDR-берст >120 Мбит/с мгновенно. [П] механизм: полисер VPS режет/задерживает
+  хвост берста → late-отброс jitterbuffer (дедлайн 100 мс) → кадр без хвоста →
+  динамическая порча нижней половины. Экран@800 чист, окно@800 глючит.
+  [П] отличие окна: пачечная доставка WGC (framerate 0/1) + gop-size=60 в
+  КАДРАХ → при большей эффективной fps IDR чаще → берстов больше. Проверка:
+  прогон окно@800 WAN + счётчики А/Б против экрана@800.
+- C-13 [Ф по логу] P3 (понижена с P2) — «FEC/NACK не работают» СНЯТО:
+  342 gap / 1051 Request RTX (ретраи), do-retransmission=0 ожидаемо для
+  generic NACK тем же SSRC; выборка 6/6 «потерянных» пришла через 0.08–0.24 мс
+  = REORDER, не потери (RTT 4 мс). FEC-конвейер инстанцирован (181083 строки
+  rtpstorage/rtpulpfecdec); наличие ulpfecdec подтвердить счётчиком (В).
+  Открыто: сколько пакетов не пришло вообще (А) / отброшено как late (Б).
+- C-7 [Ф/П] P3 — свёрнутое окно ПОСЛЕ старта: клиент молчит. Жду решения.
+- C-8 [П] P3 — ACL pipe создаёт d3d11ipcsink, клиенту не задать.
+- C-9 [Ф] P3 — encoderOptions: проба ~17 кодировщиков в конструкторе.
 
-Этап A — точечные фиксы (каждый — отдельный коммит, малый diff):
-1. Остаток B45 (P1): capsfilter формата ставить ВСЕГДА в сетевом режиме
-   (убрать условие isMF || isX26x || hasSize для фильтра; videoscale
-   оставить по isMF || hasSize). Формат: I420 софт / NV12 железо — как есть.
-2. B35 (P2): буферизовать stdout хелпера до '\n', искать READY в целой
-   строке. READY-гейт B46 (caps-запрос до сборки пайплайна) НЕ трогать.
-3. Env хелпера: QProcessEnvironment копия, GST_DEBUG_FILE хелперу подменять
-   на путь с %p (или убирать) — постоянный фикс sharing violation 32.
-4. Комментарий над latency: привести в соответствие значению 100; значение
-   НЕ менять (решение пользователя).
-5. B19: nonce (QUuid) в имени pipe. B33: IsIconic-фильтр в списке окон.
-6. B28: стабильный ключ Entry + fail closed при выборе (камера — стабильный
-   device.path/props; окно — hwnd + pid, перепроверка IsWindow/pid перед
-   стартом; несовпало → ошибка, не тихий захват чужого окна).
-7. B42: автообновление списка — bus монитора (gst_device_monitor_get_bus) →
-   дебаунс refresh(); работающий источник refresh не портит (проверено).
-8. B21: пробу ~17 кодировщиков кэшировать на процесс (ленивая перепроверка).
-9. WgcHelper: B29 (add_Closed → чистый выход), B30 (watchdog quit-before-run),
-   B31 (Close вне мьютекса через Invoke), B34 (unref на error-путях,
-   RoUninitialize/CloseHandle на ранних return). Инварианты: watchdog join
-   до разрушения стека; ready/readyTimeoutId только из главного цикла.
-10. B32: generation-счётчик ответов портала.
+Опровергнутые гипотезы (НЕ повторять)
+- B45-остаток как причина артефактов (C-1 в дереве, profile-id=1, x264 глючил).
+- Статический stride / формат; C-14 нечётная высота; H-A гонка GPU→CPU
+  (LAN с тем же размером чистый).
+- «READY+query_caps ждёт CONFIG» (C-11, код плагина).
+- «Нет do-retransmission = NACK сломан»; «нет строк FEC = FEC сломан»;
+  «пустой grep rtpmap = FEC не согласован» (SDP дампится на LOG=6, не DEBUG=5).
+- «Окно@800 глючит из-за рекурсивного зеркала» — зеркалом был ЭКРАН,
+  окно нормальное (поправка пользователя). Контент-сложность окна снята.
 
-— Пауза: пользователь прогоняет чеклист AGENTS «Как проверять» (B37 выход
-без TypeError, B46 матрица + свёрнутое окно ~5 с, B4 чистота эхо, пресеты).
-До его подтверждения всё помечать «в дереве, ожидает прогона», не «закрыто».
+REQ
+- REQ → server: пока НЕ отправляется (C-13 снята как баг восстановления);
+  вернётся, если А/Б покажут истинные потери без восстановления.
+- REQ → integrator: место журнала (корень репо, вне client/**) — подтвердить.
+- REQ → integrator: client/VideoPipeline.h: encoderOptions NOTIFY вместо
+  CONSTANT (additive) для B21.
 
-Этап B — распил (move-only коммиты, поведение не менять):
-- client/media/: EncoderCatalog (таблицы кодеков, проба, applyBitrateKbps,
-  автобитрейт-проба), SenderBuilder (createServerStages), ReceiveBuilder
-  (buildReceiveChain, фолбэк B11).
-- client/capture/: VideoSourceModel, WgcHelper-оркестрация, X11Capture,
-  ScreenCastPortal.
-- client/signaling/: SignalingClient (перенос как есть).
-- VideoPipeline.{h,cpp} — фасад: Q_PROPERTY, select/stop/teardown, pollBus.
-- CMakeLists.txt обновить; QML не править (API заморожен).
-Инварианты переноса: B43-probe на sink-пад первого звена; синхронный
-BLOCK-probe + receiveProbeAllowed_; receiveChain_/mainChain_ чистятся до
-уничтожения bin; ERROR-ветка pollBus (атрибуция до free, ошибка после
-решения о фолбэке); B24 disconnect(this) старому SignalingClient;
-createOutput floating/ref_sink по платформам; порядок main.cpp не трогать.
+Отклонения от CONTRACTS
+- Компиляция в среде агента невозможна; сборку/прогон делает пользователь.
+- C-11: «READY-гейт» → «PAUSED-гейт», intent сохранён; прошу подтвердить.
+- Журнал в корне репо — по COMMON.
 
-Definition of done: обе сборки зелёные (контейнер + CLANG64); QML работает
-без правок; чеклист пользователя этапа A пройден; отчёт по COMMON.
+Как проверить
+  ./build_win.sh ; docker build -t debian13-build . && ./build_client.sh
+  # А: awk match expected/got → missing.txt; grep Received → received.txt;
+  #    comm -23 → истинно не пришедшие.
+  # Б: grep -cEi "too late" ; grep -nEi "too late|dropping|lost|duplicate".
+  # В: grep -c rtpulpfecdec / rtpstorage ; grep -nEi recover (gst-sdp-6252.log).
+  # Г: окно@800 WAN, env rtpjitterbuffer:5,rtpsession:4,webrtcbin:4 → А+Б.
+  # Д: gst-inspect-1.0 nvd3d11h265enc | grep -iE intra-refresh|vbv|gop.
 
-НЕ делать: сигналинг v2, несколько поверхностей (остаток B22), аудио,
-simulcast-UI — волна 2. B11-репро (форс Y444) — только инструкцией для
-пользователя, самому на железе не «проверять».
+Следующие шаги
+  Ждём А/Б/В/Г/Д. Если подтвердится late/потери хвостов берстов: клиентский
+  фикс сглаживания берста (intra-refresh/VBV/GOP-в-секундах, ≤1.26, latency
+  не трогать). Партия 2: B28, B42, B21, WgcHelper B29/B30/B31/B34, B32.
+  Этап B (распил) — после чеклиста этапа A.

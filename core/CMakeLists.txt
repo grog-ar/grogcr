@@ -1,0 +1,71 @@
+cmake_minimum_required(VERSION 3.21)
+project(grogar-core VERSION 0.1 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+option(GROGAR_CORE_TESTS "Тесты grogar-core (CTest)" ON)
+
+# Системные зависимости (AGENT_CORE): sqlite3 + libargon2.
+# Тип сборки/санитайзеры приходят из build-скриптов (infra).
+find_package(PkgConfig REQUIRED)
+find_package(Threads REQUIRED)
+pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
+pkg_check_modules(ARGON2 REQUIRED IMPORTED_TARGET libargon2)
+
+# schema.sql — единственный источник схемы; встраивается в библиотеку строкой.
+file(READ ${CMAKE_CURRENT_SOURCE_DIR}/src/schema.sql GROGAR_SCHEMA_SQL)
+configure_file(src/schema_sql.cpp.in
+               ${CMAKE_CURRENT_BINARY_DIR}/schema_sql.cpp @ONLY)
+
+add_library(grogar-core STATIC
+    src/db.cpp
+    src/perms.cpp
+    src/schema.cpp
+    src/acl.cpp
+    src/audit.cpp
+    src/auth.cpp
+    src/crypto.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/schema_sql.cpp
+)
+target_include_directories(grogar-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(grogar-core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+# nlohmann/json — вендоренный single-header (подключается с коммита 4).
+target_include_directories(grogar-core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
+target_link_libraries(grogar-core PUBLIC
+    PkgConfig::SQLITE3
+    PkgConfig::ARGON2
+    Threads::Threads
+)
+
+if(GROGAR_CORE_TESTS)
+    enable_testing()
+
+    add_executable(test_schema test/test_schema.cpp)
+    target_link_libraries(test_schema PRIVATE grogar-core)
+    foreach(case fresh_tables idempotent pragmas meta bootstrap
+                 constraints fk tx_nested version_guard)
+        add_test(NAME schema.${case} COMMAND test_schema ${case})
+    endforeach()
+
+    # Компиляция всех публичных заголовков (замороженный API).
+    add_executable(headers_smoke test/headers_smoke.cpp)
+    target_link_libraries(headers_smoke PRIVATE grogar-core)
+    add_test(NAME headers.compile COMMAND headers_smoke)
+
+    add_executable(test_acl test/test_acl.cpp)
+    target_link_libraries(test_acl PRIVATE grogar-core)
+    foreach(case pure_chess pure_deny_wins pure_everyone_first pure_deep_override
+                 pure_owner db_member_filter db_global_union db_deep_override
+                 db_owner_bypass require_perm_error)
+        add_test(NAME acl.${case} COMMAND test_acl ${case})
+    endforeach()
+
+    add_executable(test_auth test/test_auth.cpp)
+    target_link_libraries(test_auth PRIVATE grogar-core)
+    foreach(case sha256_vectors create_validate login_flow login_failures
+                 sessions_logout change_password reset_password ban_unban
+                 owner_token delete_account)
+        add_test(NAME auth.${case} COMMAND test_auth ${case})
+    endforeach()
+endif()
