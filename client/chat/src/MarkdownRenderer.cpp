@@ -68,12 +68,18 @@ QString plainText(const MD::Block::Items &items)
             break;
         case MD::ItemType::Link: {
             const auto *l = static_cast<const MD::Link *>(item.data());
-            out += l->p() ? plainText(l->p()->items()) : l->text();
+            if (l->p() && !l->p()->isEmpty())
+                out += plainText(l->p()->items());
+            else
+                out += l->text().isEmpty() ? l->url() : l->text();
             break;
         }
         case MD::ItemType::Image: {
             const auto *img = static_cast<const MD::Image *>(item.data());
-            out += img->p() ? plainText(img->p()->items()) : img->text();
+            if (img->p() && !img->p()->isEmpty())
+                out += plainText(img->p()->items());
+            else
+                out += img->text().isEmpty() ? img->url() : img->text();
             break;
         }
         default: {
@@ -86,25 +92,38 @@ QString plainText(const MD::Block::Items &items)
     return out;
 }
 
-// Картинка → кликабельный чип-плейсхолдер (вложения — отдельный конвейер, волна 2+).
+// Картинка → ТЕКСТ чипа-плейсхолдера (вложения — отдельный конвейер, волна 2+).
+// Ссылку навешивает вызывающий: вложенные <a> недопустимы (ссылка-картинка).
+// p() у md4qt ненулевой по умолчанию — проверяем isEmpty(), а не указатель.
 QString imageChip(const MD::Image &img)
 {
-    const QString alt = img.p() ? plainText(img.p()->items()) : img.text();
-    const QString chip = QStringLiteral("[изображение: %1]").arg(alt.isEmpty() ? img.url() : alt);
-    if (allowedUrl(img.url()))
-        return QStringLiteral("<a href=\"%1\">%2</a>").arg(esc(img.url()), esc(chip));
-    return esc(chip);
+    QString alt = img.p() && !img.p()->isEmpty() ? plainText(img.p()->items()) : img.text();
+    if (alt.isEmpty())
+        alt = img.url();
+    return esc(QStringLiteral("[изображение: %1]").arg(alt));
 }
 
 QString inlineHtml(const MD::Block::Items &items, QStringList *mathOut)
 {
     QString out;
+    // Мягкий перенос: md4qt кладёт строки абзаца в ОТДЕЛЬНЫЕ узлы, а перевод
+    // строки восстанавливает обходчик по позициям (visitor.cpp: startLine != l).
+    // Повторяем приём, но в чате показываем <br/>, а не '\n'.
+    qsizetype prevEndLine = items.isEmpty() ? -1 : items.front()->startLine();
+    bool prevWasBreak = false;
+
     for (const auto &item : items) {
+        if (!prevWasBreak && prevEndLine >= 0 && item->startLine() >= 0
+            && item->startLine() != prevEndLine)
+            out += QStringLiteral("<br/>"); // после LineBreak не дублируем
+        prevEndLine = item->endLine();
+        prevWasBreak = item->type() == MD::ItemType::LineBreak;
+
         switch (item->type()) {
         case MD::ItemType::Text: {
             const auto *t = static_cast<const MD::Text *>(item.data());
             QString s = emojiSlots(esc(t->text()));
-            s.replace(QLatin1Char('\n'), QStringLiteral("<br/>")); // мягкий перенос — как в чате
+            s.replace(QLatin1Char('\n'), QStringLiteral("<br/>"));
             out += wrapStyle(t->opts(), s);
             break;
         }
@@ -126,18 +145,31 @@ QString inlineHtml(const MD::Block::Items &items, QStringList *mathOut)
         }
         case MD::ItemType::Link: {
             const auto *l = static_cast<const MD::Link *>(item.data());
-            const QString label = l->img() ? imageChip(*l->img())
-                : l->p() ? inlineHtml(l->p()->items(), mathOut)
-                : esc(l->text());
+            // T11: Link::Link() : m_img(new Image), LinkBase::LinkBase() :
+            // m_p(new Paragraph) — img()/p() ненулевые ВСЕГДА, судим по содержимому.
+            QString label;
+            if (l->img() && !l->img()->url().isEmpty())
+                label = imageChip(*l->img()); // ссылка-картинка [![alt](img)](url)
+            else if (l->p() && !l->p()->isEmpty())
+                label = inlineHtml(l->p()->items(), mathOut);
+            else if (!l->text().isEmpty())
+                label = esc(l->text());
+            else
+                label = esc(l->url()); // автолинк <url>: заполнен только url()
             if (allowedUrl(l->url()))
                 out += QStringLiteral("<a href=\"%1\">%2</a>").arg(esc(l->url()), label);
             else
                 out += label; // запрещённая схема — просто текст, без ссылки
             break;
         }
-        case MD::ItemType::Image:
-            out += imageChip(*static_cast<const MD::Image *>(item.data()));
+        case MD::ItemType::Image: {
+            const auto *img = static_cast<const MD::Image *>(item.data());
+            const QString chip = imageChip(*img);
+            out += allowedUrl(img->url())
+                ? QStringLiteral("<a href=\"%1\">%2</a>").arg(esc(img->url()), chip)
+                : chip;
             break;
+        }
         case MD::ItemType::RawHtml:
             // Сырой HTML запрещён (спека §10): показываем как литеральный текст.
             out += esc(static_cast<const MD::RawHtml *>(item.data())->text());

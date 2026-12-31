@@ -125,8 +125,10 @@ int main(int argc, char **argv)
 				snapshot.push_back(entry.second);
 		}
 		const auto now = std::chrono::steady_clock::now();
-		for (const auto &session : snapshot)
+		for (const auto &session : snapshot) {
 			session->expireIfStale(now);
+			session->logStatsIfDue(now); // S-5
+		}
 		// B25: отставленные PC/Track/WS умирают здесь, на главном потоке.
 		// Вне mutex: деструкторы могут звать close() → erase под тем же локом.
 		retire::drain();

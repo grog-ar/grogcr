@@ -17,6 +17,7 @@ add_executable(GrogarServer
     EchoSession.cpp
     GopCache.h
     GopCache.cpp
+    MediaStats.h
     RetireQueue.h
     RetireQueue.cpp
     Rtp.h
@@ -44,3 +45,6 @@ add_test(NAME rtp COMMAND test_rtp)
 
 add_executable(test_gopcache test/test_gopcache.cpp GopCache.h GopCache.cpp)
 add_test(NAME gopcache COMMAND test_gopcache)
+
+add_executable(test_media_stats test/test_media_stats.cpp MediaStats.h)
+add_test(NAME media_stats COMMAND test_media_stats)

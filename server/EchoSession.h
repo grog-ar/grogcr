@@ -12,6 +12,7 @@
 #include <string>
 
 #include "GopCache.h"
+#include "MediaStats.h"
 #include "Rtp.h"
 
 // Одно эхо-соединение: WebSocket-сигналинг + PeerConnection с одним видеотреком (sendrecv).
@@ -27,6 +28,8 @@ public:
     void start();
 	// B9: зовётся из главного цикла сервера; закрывает сессию, не приславшую offer к дедлайну.
 	void expireIfStale(std::chrono::steady_clock::time_point now);
+	// S-5: печать дельты медиасчётчиков раз в 2 с; зовётся из главного цикла.
+	void logStatsIfDue(std::chrono::steady_clock::time_point now);
 	// B27: штатное закрытие из главного цикла (graceful shutdown). Вызывающий
 	// держит сильную ссылку; close() идемпотентен и зовётся вне mutex_.
 	void close();
@@ -69,5 +72,7 @@ private:
 	std::chrono::steady_clock::time_point rateWindowStart_ = created_;
 	unsigned messagesInWindow_ = 0;
 	std::chrono::steady_clock::time_point lastPli_{};
+	MediaStats stats_; // S-5: доступ под mutex_, как gop_
+	std::chrono::steady_clock::time_point lastStatsLog_ = created_;
 	bool closed_ = false;
 };

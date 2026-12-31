@@ -179,6 +179,11 @@ uint8_t payloadType(std::span<const std::byte> packet)
     return u8(packet[1]) & 0x7F;
 }
 
+uint16_t sequenceNumber(std::span<const std::byte> packet)
+{
+    return static_cast<uint16_t>((u8(packet[2]) << 8) | u8(packet[3]));
+}
+
 uint32_t ssrc(std::span<const std::byte> packet)
 {
     return (static_cast<uint32_t>(u8(packet[8])) << 24) |

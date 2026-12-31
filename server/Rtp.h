@@ -15,6 +15,8 @@ inline constexpr size_t kHeaderSize = 12;
 
 bool isRtcp(std::span<const std::byte> packet);
 uint8_t payloadType(std::span<const std::byte> packet);
+// S-5: номер последовательности. Предусловие то же: размер >= kHeaderSize.
+uint16_t sequenceNumber(std::span<const std::byte> packet);
 uint32_t ssrc(std::span<const std::byte> packet);
 void setSsrc(std::span<std::byte> packet, uint32_t value);
 

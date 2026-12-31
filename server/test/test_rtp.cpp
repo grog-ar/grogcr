@@ -26,8 +26,9 @@ std::vector<std::byte> mk(std::initializer_list<int> vals)
 }
 
 // Минимальный RTP V=2: 12 байт заголовка + payload. b0 — флаги (CSRC/ext/pad).
-std::vector<std::byte> rtp(uint8_t pt, uint32_t ssrc, const std::vector<std::byte> &payload,
-                           uint8_t b0 = 0x80)
+// Имя НЕ rtp: совпадение с пространством имён rtp даёт ambiguous name lookup.
+std::vector<std::byte> mkRtp(uint8_t pt, uint32_t ssrc, const std::vector<std::byte> &payload,
+                             uint8_t b0 = 0x80)
 {
     std::vector<std::byte> v;
     v.push_back(std::byte(b0));
@@ -86,8 +87,9 @@ int main()
 
     // ssrc / setSsrc roundtrip.
     {
-        auto p = rtp(96, 0xDEADBEEFu, mk({ 1, 2, 3 }));
+        auto p = mkRtp(96, 0xDEADBEEFu, mk({ 1, 2, 3 }));
         assert(ssrc(p) == 0xDEADBEEFu);
+        assert(sequenceNumber(p) == 1); // S-5
         setSsrc(p, 0x12345678u);
         assert(ssrc(p) == 0x12345678u);
         assert(payloadType(p) == 96);
@@ -95,7 +97,7 @@ int main()
 
     // payload(): базовый, CSRC, extension, padding, усечённые.
     {
-        const auto basic = rtp(96, 1, mk({ 1, 2, 3 }));
+        const auto basic = mkRtp(96, 1, mk({ 1, 2, 3 }));
         assert(spanEq(payload(basic), { 1, 2, 3 }));
 
         // 1 CSRC (b0=0x81): 12 + 4 байта CSRC, затем payload.
@@ -115,14 +117,14 @@ int main()
         assert(spanEq(payload(ext), { 9 }));
 
         // padding (b0=0xA0): payload {1,2,3} + pad {0,0,3}.
-        const auto pad = rtp(96, 1, mk({ 1, 2, 3, 0, 0, 3 }), 0xA0);
+        const auto pad = mkRtp(96, 1, mk({ 1, 2, 3, 0, 0, 3 }), 0xA0);
         assert(spanEq(payload(pad), { 1, 2, 3 }));
 
         // pad=0 — некорректно → пусто.
-        const auto pad0 = rtp(96, 1, mk({ 1, 2, 0 }), 0xA0);
+        const auto pad0 = mkRtp(96, 1, mk({ 1, 2, 0 }), 0xA0);
         assert(payload(pad0).empty());
         // pad больше остатка → пусто.
-        const auto padBig = rtp(96, 1, mk({ 1, 9 }), 0xA0);
+        const auto padBig = mkRtp(96, 1, mk({ 1, 9 }), 0xA0);
         assert(payload(padBig).empty());
         // усечённый заголовок.
         assert(payload(mk({ 0x80, 96, 0 })).empty());

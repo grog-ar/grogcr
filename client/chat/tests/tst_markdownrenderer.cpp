@@ -31,16 +31,42 @@ QVariantMap taskItem(const QString &text, bool checked)
             {QStringLiteral("checked"), checked}};
 }
 
-void expect(MarkdownRenderer &r, const QString &md, const QVariantList &expected, const char *name)
+// Консоль Windows глотает кириллицу: дампим ASCII с \uXXXX, иначе разбор
+// расхождений по логу невозможен (T12). Метки дампа — ASCII намеренно.
+QString asciiSafe(const QString &s)
 {
-    const auto actual = r.render(md);
-    if (actual != expected)
-        qDebug() << "КЕЙС:" << name << "\nMD:" << md
-                 << "\nОЖИДАЛОСЬ:" << expected << "\nПОЛУЧИЛОСЬ:" << actual;
-    CHECK(actual == expected);
-    qInfo() << "OK:" << name;
+    QString out;
+    for (QChar c : s) {
+        const uint u = c.unicode();
+        if (u < 0x20 || u > 0x7E)
+            out += QStringLiteral("\\u%1").arg(u, 4, 16, QLatin1Char('0'));
+        else
+            out += c;
+    }
+    return out;
 }
 
+QString dump(const QVariantList &blocks)
+{
+    QString s;
+    QDebug(&s).noquote() << blocks;
+    return asciiSafe(s);
+}
+
+int g_case = 0;
+
+void expect(MarkdownRenderer &r, const QString &md, const QVariantList &expected, const char *name)
+{
+    const int n = ++g_case;
+    const auto actual = r.render(md);
+    if (actual != expected)
+        qDebug().noquote() << "FAIL case" << n << asciiSafe(QString::fromUtf8(name))
+                           << "\nMD:" << asciiSafe(md)
+                           << "\nEXPECTED:" << dump(expected)
+                           << "\nACTUAL:" << dump(actual);
+    CHECK(actual == expected);
+    qInfo() << "OK: case" << n << name;
+}
 } // namespace
 
 int main(int argc, char **argv)
@@ -68,6 +94,9 @@ int main(int argc, char **argv)
            {para(QStringLiteral("<a href=\"https://example.com\">https://example.com</a>"))}, "автолинк");
     expect(r, QStringLiteral("![кот](https://x/cat.png)"),
            {para(QStringLiteral("<a href=\"https://x/cat.png\">[изображение: кот]</a>"))}, "картинка-чип");
+    expect(r, QStringLiteral("[![кот](https://x/cat.png)](https://example.com)"),
+           {para(QStringLiteral("<a href=\"https://example.com\">[изображение: кот]</a>"))},
+           "ссылка-картинка");
     expect(r, QStringLiteral("hi :smile: ok"),
            {para(QStringLiteral("hi <img src=\"image://grogar-emoji/smile\"/> ok"))}, "эмодзи-слот");
     expect(r, QStringLiteral("12:30:45"),

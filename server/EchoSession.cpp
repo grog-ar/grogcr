@@ -106,6 +106,44 @@ void EchoSession::expireIfStale(std::chrono::steady_clock::time_point now)
 	close();
 }
 
+// S-5: дельта медиасчётчиков раз в 2 с. Печать вне mutex_ (инвариант).
+// Пустые интервалы не печатаем — лог не засоряется idle-сессиями.
+void EchoSession::logStatsIfDue(std::chrono::steady_clock::time_point now)
+{
+    if (now - lastStatsLog_ < std::chrono::seconds(2))
+        return;
+    MediaStats::Snapshot s;
+    {
+        std::lock_guard lock(mutex_);
+        if (closed_)
+            return;
+        s = stats_.snapshot();
+        stats_.reset();
+        lastStatsLog_ = now;
+    }
+    if (s.rtpIn == 0 && s.nackSeqs == 0)
+        return;
+    // S-9: loss — не пришло вообще; holes = loss + late; burst — макс. серия.
+    std::printf("[session %llu] media 2s: in=%llu out=%llu loss=%llu holes=%llu "
+                "late=%llu burst=%u series=%llu dup=%llu foreign=%llu(first=%u) | "
+                "NACK: seq=%llu hit=%llu miss=%llu | PLI=%llu\n",
+                static_cast<unsigned long long>(id_),
+                static_cast<unsigned long long>(s.rtpIn),
+                static_cast<unsigned long long>(s.rtpOut),
+                static_cast<unsigned long long>(s.gaps),
+                static_cast<unsigned long long>(s.holes),
+                static_cast<unsigned long long>(s.late),
+                static_cast<unsigned>(s.maxBurst),
+                static_cast<unsigned long long>(s.gapRuns),
+                static_cast<unsigned long long>(s.dups),
+                static_cast<unsigned long long>(s.foreign),
+                static_cast<unsigned>(s.firstForeign),
+                static_cast<unsigned long long>(s.nackSeqs),
+                static_cast<unsigned long long>(s.nackHit),
+                static_cast<unsigned long long>(s.nackMiss),
+                static_cast<unsigned long long>(s.pliSent));
+}
+
 void EchoSession::onWsMessage(const std::string &text)
 {
 	// B9: дешёвые проверки до parse. Лимит размера ограничивает и глубину рекурсии
@@ -436,6 +474,7 @@ void EchoSession::handleRtp(rtc::binary &data)
 	const std::span<std::byte> packet(data);
 	if (packet.size() < rtp::kHeaderSize)
 		return;
+	stats_.onRtpIn(rtp::sequenceNumber(packet), rtp::ssrc(packet)); // S-5, S-9
 	if (!clientSsrc_) {
 		// B17: бэкстоп к рероллу в handleOffer — SSRC мог быть не объявлен в offer.
 		// Коллизия ломает эхо; close() под mutex_ нельзя — флаг, закроет onTrackMessage.
@@ -467,6 +506,7 @@ void EchoSession::handleRtp(rtc::binary &data)
 	rtp::setSsrc(packet, serverSsrc_);
 	try {
 		track_->send(data.data(), data.size());
+		stats_.onRtpOut(); // S-5
     } catch (const std::exception &e) {
         // Трек мог закрыться внутри libdatachannel до прихода колбэка onClosed;
         // закрытие сессии сделает сам колбэк, здесь только не роняем его поток.
@@ -490,6 +530,15 @@ void EchoSession::handleRtcp(const rtc::binary &data)
             break;
         if (pt == 206 && (fmt == 1 || fmt == 4)) // PLI / FIR
             requestKeyframe();
+        // S-5: NACK (PT=205, FMT=1). Заголовок 12 байт, далее FCI по 4 байта.
+        if (pt == 205 && fmt == 1 && length >= 16) {
+            const auto be16 = [&data](size_t off) {
+                return static_cast<uint16_t>((std::to_integer<uint8_t>(data[off]) << 8) |
+                                             std::to_integer<uint8_t>(data[off + 1]));
+            };
+            for (size_t off = pos + 12; off + 4 <= pos + length; off += 4)
+                stats_.onNackField(be16(off), be16(off + 2));
+        }
         pos += length;
     }
 }
@@ -502,7 +551,8 @@ void EchoSession::requestKeyframe()
     if (now - lastPli_ < kPliMinInterval)
         return;
     lastPli_ = now;
-
+    stats_.onPliSent(); // S-5
+	
     // PLI отправителю: в эхо это тот же клиент, его исходящий SSRC.
     std::array<std::byte, 12> pli{};
     pli[0] = std::byte(0x81); // V=2, FMT=1 (PLI)

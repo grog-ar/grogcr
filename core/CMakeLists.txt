@@ -26,6 +26,9 @@ add_library(grogar-core STATIC
     src/audit.cpp
     src/auth.cpp
     src/crypto.cpp
+    src/roles.cpp
+    src/invites.cpp
+    src/channels.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/schema_sql.cpp
 )
 target_include_directories(grogar-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -67,5 +70,27 @@ if(GROGAR_CORE_TESTS)
                  sessions_logout change_password reset_password ban_unban
                  owner_token delete_account)
         add_test(NAME auth.${case} COMMAND test_auth ${case})
+    endforeach()
+
+    add_executable(test_roles test/test_roles.cpp)
+    target_link_libraries(test_roles PRIVATE grogar-core)
+    foreach(case create_ceiling create_parent_scope edit_scope edit_ceiling
+                 system_immutable remove_reparent move_rules assign_scope
+                 exclusive_group sticky_self owner_role_protected subtree_helper)
+        add_test(NAME roles.${case} COMMAND test_roles ${case})
+    endforeach()
+
+    add_executable(test_invites test/test_invites.cpp)
+    target_link_libraries(test_invites PRIVATE grogar-core)
+    foreach(case create_redeem_limit redeem_validation create_perms revoke_perms
+                 revoke_kick revoke_ban ban_by_invite revoke_all_by_user)
+        add_test(NAME invites.${case} COMMAND test_invites ${case})
+    endforeach()
+
+    add_executable(test_channels test/test_channels.cpp)
+    target_link_libraries(test_channels PRIVATE grogar-core)
+    foreach(case create_tree depth_limit manage_perms move_rules
+                 remove_rules acl_bits acl_effect reads)
+        add_test(NAME channels.${case} COMMAND test_channels ${case})
     endforeach()
 endif()
