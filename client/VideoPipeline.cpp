@@ -170,9 +170,12 @@ bool codecFromEncodingName(const gchar *encoding, Codec &codec)
 }
 
 // Элемент может быть зарегистрирован, но не работать без драйвера: переход в READY это отсекает.
-GstElement *makeFirstAvailable(std::span<const char *const> factories, QString &chosen)
+GstElement *makeFirstAvailable(std::span<const char *const> factories, QString &chosen,
+                               const QStringList &skip = {})
 {
     for (const char *factory : factories) {
+        if (skip.contains(QLatin1StringView(factory)))
+            continue;
         GstElement *element = gst_element_factory_make(factory, nullptr);
         if (!element)
             continue;
@@ -361,28 +364,8 @@ VideoPipeline::VideoPipeline(VideoSourceModel *sources, QObject *parent)
     connect(portal_, &ScreenCastPortal::ready, this, [this](quint32 nodeId, int fd) {
         setPending(false);
         portalFd_ = fd;
-
-        GstElement *source = gst_element_factory_make("pipewiresrc", nullptr);
-        if (!source) {
-            setError(QStringLiteral("Элемент GStreamer pipewiresrc недоступен"));
-            teardown();
-            return;
-        }
-
-        // Свой дубликат держим до teardown: владение fd внутри pipewiresrc
-        // зависит от версии PipeWire, закрывать его дважды нельзя.
-        const QByteArray node = QByteArray::number(nodeId);
-        const char *nodeProperty =
-            g_object_class_find_property(G_OBJECT_GET_CLASS(source), "target-object")
-                ? "target-object"
-                : "path";
-        g_object_set(source,
-                     "fd", ::dup(portalFd_),
-                     nodeProperty, node.constData(),
-                     "do-timestamp", TRUE,
-                     nullptr);
-
-        startWithSource(source, pendingSourceName_);
+        portalNodeId_ = nodeId;
+        startPortalSource(nodeId);
     });
 
     connect(portal_, &ScreenCastPortal::failed, this, [this](const QString &message) {
@@ -401,10 +384,43 @@ VideoPipeline::~VideoPipeline()
     teardown();
 }
 
+#ifdef GROGAR_HAVE_PORTAL
+// Общий старт портал-источника: первый запуск и B11-рестарт сессии.
+// Нода жива, пока открыт портал-сеанс; fd не перевыпрашиваем.
+void VideoPipeline::startPortalSource(quint32 nodeId)
+{
+    GstElement *source = gst_element_factory_make("pipewiresrc", nullptr);
+    if (!source) {
+        setError(QStringLiteral("Элемент GStreamer pipewiresrc недоступен"));
+        teardown();
+        return;
+    }
+    // Свой дубликат держим до teardown: владение fd внутри pipewiresrc
+    // зависит от версии PipeWire, закрывать его дважды нельзя.
+    const QByteArray node = QByteArray::number(nodeId);
+    const char *nodeProperty =
+        g_object_class_find_property(G_OBJECT_GET_CLASS(source), "target-object")
+            ? "target-object"
+            : "path";
+    g_object_set(source,
+                 "fd", ::dup(portalFd_),
+                 nodeProperty, node.constData(),
+                 "do-timestamp", TRUE,
+                 nullptr);
+    startWithSource(source, pendingSourceName_);
+}
+#endif
+
 void VideoPipeline::setVideoItem(QQuickItem *item)
 {
     if (videoItem_ == item)
         return;
+    // B22: sink хранит сырой указатель на прежнюю поверхность; QPointer videoItem_
+    // обнулится сам, а указатель внутри sink — нет. Смена/исчезновение item при
+    // живом тракте оставила бы его висеть. При штатном выходе порядок уже
+    // гарантирован aboutToQuit (client/main.cpp), это защита остальных путей.
+    if (pipeline_)
+        teardown();
     videoItem_ = item;
     emit videoItemChanged();
 }
@@ -611,6 +627,35 @@ void VideoPipeline::onWgcReady()
                  "do-timestamp", TRUE,
                  nullptr);
 
+    // B46: не пускаем пайплайн в фиксацию caps, пока хелпер не отдал реальный
+    // формат. d3d11ipcsrc без caps от IPC-сервера возвращает шаблон пада, и
+    // basesrc фиксирует заглушку 320x240 (gst_d3d11_ipc_src_fixate) — энкодер
+    // настраивается на неё и отказывает на кадрах реального размера. Переводим
+    // источник в READY и один раз запрашиваем caps: этот вызов ждёт CONFIG от
+    // хелпера и кэширует реальные caps в IPC-клиенте, поэтому последующая
+    // negotiation при старте пайплайна уже не может уйти в шаблон. Запрос
+    // однопоточный (пайплайн ещё не собран) — конкурентных caps-query нет.
+    if (gst_element_set_state(source, GST_STATE_READY) == GST_STATE_CHANGE_FAILURE) {
+        gst_object_unref(source);
+        setError(QStringLiteral("Не удалось подключиться к хелперу захвата окна"));
+        teardown();
+        return;
+    }
+    GstPad *srcPad = gst_element_get_static_pad(source, "src");
+    GstCaps *caps = srcPad ? gst_pad_query_caps(srcPad, nullptr) : nullptr;
+    if (srcPad)
+        gst_object_unref(srcPad);
+    const bool haveCaps = caps && gst_caps_is_fixed(caps);
+    if (caps)
+        gst_caps_unref(caps);
+    if (!haveCaps) {
+        gst_element_set_state(source, GST_STATE_NULL);
+        gst_object_unref(source);
+        setError(QStringLiteral("Хелпер захвата окна не отдал формат кадров"));
+        teardown();
+        return;
+    }
+
     setPending(false);
     startWithSource(source, pendingSourceName_);
     if (active())
@@ -622,8 +667,12 @@ void VideoPipeline::stopWgcHelper()
     wgcWindowTimer_.stop();
     wgcHwnd_ = 0;
     if (!wgcProcess_)
-        return;
-    wgcProcess_->disconnect(this);
+		return;
+	// До kill: после disconnect сигналы stderr больше не придут.
+	wgcStderr_ += QString::fromUtf8(wgcProcess_->readAllStandardError());
+	if (!wgcStderr_.trimmed().isEmpty())
+		qInfo() << "WGC-хелпер stderr:" << wgcStderr_.trimmed();
+	wgcProcess_->disconnect(this);
     wgcProcess_->kill();
     wgcProcess_->waitForFinished(2000);
     wgcProcess_->deleteLater();
@@ -684,6 +733,49 @@ GstElement *VideoPipeline::createLeakyQueue()
                  "leaky", 2,
                  nullptr);
     return queue;
+}
+
+// B43: pipewiresrc превращает peer-caps в список EnumFormat для pw_stream_connect.
+// Фиксированный размер из capsfilter'а доходит до источника через caps-query:
+// videoscale добавляет диапазонные структуры, но фиксированную оставляет первой
+// (лог: "caps of peer: ...width=640,height=368..."). Нода такой формат отвергает:
+// "error set output format: -22". capsfilter-барьеры не лечат — они пересекают
+// caps, а не переписывают результат. Здесь правим именно результат: убираем
+// width/height, источник берёт native-размер, масштаб делает videoscale ниже.
+GstPadProbeReturn VideoPipeline::onSourceCapsQuery(GstPad *pad, GstPadProbeInfo *info, gpointer)
+{
+    GstQuery *query = GST_PAD_PROBE_INFO_QUERY(info);
+    if (GST_QUERY_TYPE(query) != GST_QUERY_CAPS)
+        return GST_PAD_PROBE_OK;
+    // pad — sink-пад первого звена после источника. Прогоняем запрос через своё
+    // звено вниз, как это сделал бы дефолтный обработчик, затем правим ответ.
+    // Реентерии нет: probe висит на sink-паде, запрос идёт с src-пада.
+    GstElement *element = gst_pad_get_parent_element(pad);
+    if (!element)
+        return GST_PAD_PROBE_OK;
+    GstPad *src = gst_element_get_static_pad(element, "src");
+    if (!src) {
+        gst_object_unref(element);
+        return GST_PAD_PROBE_OK;
+    }
+    const bool answered = gst_pad_query(src, query);
+    gst_object_unref(src);
+    gst_object_unref(element);
+    if (!answered)
+        return GST_PAD_PROBE_DROP;
+    GstCaps *caps = nullptr;
+    gst_query_parse_caps_result(query, &caps); // transfer none
+    if (!caps || gst_caps_is_any(caps) || gst_caps_is_empty(caps))
+        return GST_PAD_PROBE_HANDLED;
+    GstCaps *loose = gst_caps_new_empty();
+    for (guint i = 0; i < gst_caps_get_size(caps); ++i) {
+        GstStructure *s = gst_structure_copy(gst_caps_get_structure(caps, i));
+        gst_structure_remove_fields(s, "width", "height", nullptr);
+        gst_caps_append_structure(loose, s);
+    }
+    gst_query_set_caps_result(query, loose);
+    gst_caps_unref(loose);
+    return GST_PAD_PROBE_HANDLED;
 }
 
 void VideoPipeline::startWithSource(GstElement *source, const QString &name, quint32 x11Window)
@@ -763,7 +855,7 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name, qui
         }
         // Джиттер-буфер живёт внутри webrtcbin (rtpjitterbuffer), задержка — его latency.
         // 100 мс мало для NACK через WAN: запрос+повтор должны успеть в окно буфера.
-		g_object_set(webrtc_, "latency", 200u, nullptr);
+		g_object_set(webrtc_, "latency", 100u, nullptr);
         g_signal_connect(webrtc_, "on-negotiation-needed", G_CALLBACK(onNegotiationNeeded), this);
         g_signal_connect(webrtc_, "on-ice-candidate", G_CALLBACK(onIceCandidate), this);
         g_signal_connect(webrtc_, "pad-added", G_CALLBACK(onPadAdded), this);
@@ -792,6 +884,7 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name, qui
         receiveProbeAllowed_ = true;
     }
     pipeline_ = gst_pipeline_new("grogar-preview");
+    mainChain_ = chain; // B11: атрибуция ошибок bus; элементы живут в bin до teardown
     for (GstElement *element : chain)
         gst_bin_add(GST_BIN(pipeline_), element);
 
@@ -844,8 +937,21 @@ void VideoPipeline::startWithSource(GstElement *source, const QString &name, qui
         }
     }
 
-    if (gst_element_set_state(pipeline_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
-		QString reason = QStringLiteral("Не удалось запустить пайплайн");
+	// B43: peer-query источника приходит именно на sink-пад первого звена
+	// (в логе: [sys-caps:sink] ... with filter ANY). Только pipewiresrc.
+	if (serverEnabled_ && chain.size() > 1) {
+		GstElementFactory *factory = gst_element_get_factory(source); // transfer none
+		const gchar *name = factory ? gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory)) : nullptr;
+		if (name && g_str_equal(name, "pipewiresrc")) {
+			if (GstPad *sink = gst_element_get_static_pad(chain[1], "sink")) {
+				gst_pad_add_probe(sink, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM,
+								  onSourceCapsQuery, nullptr, nullptr);
+				gst_object_unref(sink);
+			}
+		}
+	}
+	if (gst_element_set_state(pipeline_, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
+	QString reason = QStringLiteral("Не удалось запустить пайплайн");
 		// Bus может быть пуст: некоторые элементы отказывают без ERROR.
 		// Показываем состояние каждого звена — какое не дошло до PLAYING, то и виновник.
 		for (GstElement *element : chain) {
@@ -1405,7 +1511,7 @@ bool VideoPipeline::buildReceiveChain(GstPad *pad)
     GstElement *depay = gst_element_factory_make(depayloadersFor(codec), nullptr);
     GstElement *parser = gst_element_factory_make(parserFor(codec), nullptr);
     QString decoderName;
-    GstElement *decoder = makeFirstAvailable(decodersFor(codec), decoderName);
+    GstElement *decoder = makeFirstAvailable(decodersFor(codec), decoderName, decoderFallbackSkip_);
     GstElement *queue = createLeakyQueue();
     GstElement *output = createOutput();
     if (!depay || !parser || !decoder || !queue || !output) {
@@ -1419,8 +1525,12 @@ bool VideoPipeline::buildReceiveChain(GstPad *pad)
         unref(queue);
         unref(output);
         if (error_.isEmpty())
-            setError(QStringLiteral("Не удалось создать приёмный тракт %1")
-                         .arg(QLatin1StringView(codecLabel(codec))));
+            setError(decoderFallbackSkip_.isEmpty()
+                ? QStringLiteral("Не удалось создать приёмный тракт %1")
+                      .arg(QLatin1StringView(codecLabel(codec)))
+                : QStringLiteral("Приёмный тракт %1: все декодеры отказали (%2)")
+                      .arg(QLatin1StringView(codecLabel(codec)),
+                           decoderFallbackSkip_.join(QStringLiteral(", "))));
         clearReceiveProbe();
         return true;
     }
@@ -1463,7 +1573,9 @@ bool VideoPipeline::buildReceiveChain(GstPad *pad)
 
     for (GstElement *element : chain)
         gst_element_sync_state_with_parent(element);
-
+    // B11: запоминаем тракт и декодер для атрибуции ошибок; очистка в teardown.
+    receiveChain_ = { depay, parser, decoder, queue, output };
+    receiveDecoderName_ = decoderName;
     // Тракт слинкован и в PLAYING — снимаем блокировку, первый буфер идёт в depay.
     clearReceiveProbe();
 
@@ -1476,7 +1588,7 @@ void VideoPipeline::stop()
     teardown();
 }
 
-void VideoPipeline::teardown()
+void VideoPipeline::teardown([[maybe_unused]] bool keepPortalSession)
 {
     busTimer_.stop();
     setPending(false);
@@ -1492,12 +1604,15 @@ void VideoPipeline::teardown()
 #endif
 
 #ifdef GROGAR_HAVE_PORTAL
-    pendingSourceName_.clear();
-    pendingPortalTypes_ = 0;
-    portal_->close();
-    if (portalFd_ >= 0) {
-        ::close(portalFd_);
-        portalFd_ = -1;
+    if (!keepPortalSession) {
+        pendingSourceName_.clear();
+        pendingPortalTypes_ = 0;
+        portalNodeId_ = 0;
+        portal_->close();
+        if (portalFd_ >= 0) {
+            ::close(portalFd_);
+            portalFd_ = -1;
+        }
     }
 #endif
 
@@ -1525,6 +1640,10 @@ void VideoPipeline::teardown()
         gst_object_unref(pendingPad_);
         pendingPad_ = nullptr;
     }
+    // B11: указатели на звенья гаснут вместе с bin ниже — обнуляем заранее.
+    receiveChain_.clear();
+    mainChain_.clear();
+    receiveDecoderName_.clear();
     webrtc_ = nullptr;
     signalingConnected_ = false;
     negotiationRequested_ = false;
@@ -1544,6 +1663,45 @@ void VideoPipeline::teardown()
     emit activeChanged();
 }
 
+// B11: READY-проба не ловит not-negotiated на потоке. Пересоздаём сессию
+// целиком, исключив отказавший декодер: rtpjitterbuffer внутри webrtcbin
+// останавливает свою задачу на flow-error ("pausing task, reason
+// not-negotiated"), пересборка одного приёмного тракта её не возобновит.
+// Чёрный список конечен — цикл рестартов ограничен числом декодеров кодека.
+void VideoPipeline::restartWithNextDecoder()
+{
+    qWarning() << "B11: декодер" << receiveDecoderName_
+               << "отказал на потоке; пересоздаю сессию без него";
+    decoderFallbackSkip_.append(receiveDecoderName_);
+    const int row = currentRow_;
+    [[maybe_unused]] const QString name = currentSource_;
+#ifdef Q_OS_WIN
+    const quint64 hwnd = wgcHwnd_;
+#endif
+#ifdef GROGAR_HAVE_PORTAL
+    const quint32 nodeId = portalNodeId_;
+    // Портал-сеанс держим открытым: с закрытием сеанса умрёт нода PipeWire,
+    // а новый запрос потребует системного диалога.
+    teardown(nodeId != 0);
+#else
+    teardown();
+#endif
+    setError({});
+#ifdef GROGAR_HAVE_PORTAL
+    if (nodeId != 0) {
+        startPortalSource(nodeId);
+        return;
+    }
+#endif
+#ifdef Q_OS_WIN
+    if (hwnd != 0) {
+        startWgcWindow(hwnd, name);
+        return;
+    }
+#endif
+    select(row);
+}
+
 void VideoPipeline::pollBus()
 {
     if (!pipeline_)
@@ -1561,13 +1719,46 @@ void VideoPipeline::pollBus()
             qWarning() << "GStreamer ERROR от" << GST_MESSAGE_SRC_NAME(message) << ":"
                        << (error ? error->message : "неизвестная ошибка")
                        << "| debug:" << (debug ? debug : "(нет)");
-            setError(QString::fromUtf8(error ? error->message : "неизвестная ошибка"));
+            // B11: отказ приёмного тракта (depay/parser/decoder) либо
+            // not-negotiated, проброшенный наверх (nicesrc и т.п.), — пробуем
+            // следующий декодер. Ошибки основной цепочки (источник/энкодер,
+            // B43) фолбэк не запускают.
+            GstObject *src = GST_MESSAGE_SRC(message);
+            GstElement *srcElement = src && GST_IS_ELEMENT(src) ? GST_ELEMENT(src) : nullptr;
+            const int recvIndex = srcElement ? receiveChain_.indexOf(srcElement) : -1;
+            const bool receiveFailure =
+                !receiveChain_.isEmpty() &&
+                ((recvIndex >= 0 && recvIndex <= 2) ||
+                 (debug && g_strstr_len(debug, -1, "not-negotiated") &&
+                  (srcElement ? !mainChain_.contains(srcElement) : true)));
+           
+            QString text = QString::fromUtf8(error ? error->message : "неизвестная ошибка");
+			#ifdef Q_OS_WIN
+            // Причина отказа ipcsrc часто лежит в stderr хелпера, а teardown ниже
+            // убивает процесс и теряет её. Вычитываем до закрытия.
+            if (wgcProcess_) {
+                wgcStderr_ += QString::fromUtf8(wgcProcess_->readAllStandardError());
+                const QString helperLog = wgcStderr_.trimmed();
+                if (!helperLog.isEmpty()) {
+                    qWarning() << "WGC-хелпер stderr:" << helperLog;
+                    text += QStringLiteral("\nWGC-хелпер: %1").arg(helperLog);
+                }
+            }
+			#endif
             g_clear_error(&error);
             g_free(debug);
             gst_message_unref(message);
             gst_object_unref(bus);
+            // Ошибку публикуем только если это НЕ фолбэк: при рестарте сессии
+            // текст стёр бы restartWithNextDecoder, оставив вспышку в UI.
+            if (receiveFailure) {
+                restartWithNextDecoder();
+                return;
+            }
+            setError(text);
             teardown();
             return;
+			
         }
         if (type == GST_MESSAGE_EOS) {
             gst_message_unref(message);

@@ -23,7 +23,8 @@ public:
     EchoSession(uint64_t id, std::shared_ptr<rtc::WebSocket> ws, std::string announceIp,
                 std::function<void(uint64_t)> onClosed);
     void start();
-
+	// B9: зовётся из главного цикла сервера; закрывает сессию, не приславшую offer к дедлайну.
+	void expireIfStale(std::chrono::steady_clock::time_point now);
 private:
     void onWsMessage(const std::string &text);
     void handleOffer(const std::string &sdp);
@@ -32,7 +33,7 @@ private:
     void sendError(const std::string &message);
     void close();
     void onTrackMessage(rtc::binary data);
-    void handleRtp(const rtc::binary &data);
+    void handleRtp(rtc::binary &data);
     void handleRtcp(const rtc::binary &data);
     void requestKeyframe();
 
@@ -51,6 +52,13 @@ private:
     int redPt_ = -1;
     int ulpfecPt_ = -1;
     GopCache gop_;
-    std::chrono::steady_clock::time_point lastPli_{};
-    bool closed_ = false;
+	// B4: в эхо подписчиков нет — кэш write-only, не пишем его и не копируем каждый
+	// пакет. Включится с подписчиками (этап 2); тогда же — глобальный бюджет памяти.
+	bool cacheGop_ = false;
+	// B9: дедлайн offer и rate-limit сигналинга. rate-поля трогает только поток WS.
+	const std::chrono::steady_clock::time_point created_ = std::chrono::steady_clock::now();
+	std::chrono::steady_clock::time_point rateWindowStart_ = created_;
+	unsigned messagesInWindow_ = 0;
+	std::chrono::steady_clock::time_point lastPli_{};
+	bool closed_ = false;
 };

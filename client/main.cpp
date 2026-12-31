@@ -38,10 +38,20 @@ int main(int argc, char *argv[])
     QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
 #endif
 
-    QQmlApplicationEngine engine;
+    // B37: движок объявлен ПОСЛЕ pipeline/sources, значит уничтожается ПЕРВЫМ.
+    // Иначе контекстные свойства умирают раньше QML-сцены и биндинги на выходе
+    // читают уже нулевой videoPipeline ("Cannot read property … of null").
+    // Конструктор VideoPipeline по-прежнему раньше загрузки Main.qml: именно он
+    // создаёт приёмник и регистрирует QML-тип видеоповерхности.
     VideoSourceModel sources;
     VideoPipeline pipeline(&sources);
-
+    // B22: приёмник держит СЫРОЙ указатель на QQuickItem (свойство "widget").
+    // Гасим тракт до разрушения QML-сцены, пока поверхность ещё жива.
+    // stop() идемпотентен — повторный вызов в ~VideoPipeline безопасен.
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &pipeline, [&pipeline] {
+        pipeline.stop();
+    });
+    QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("sourceModel", &sources);
     engine.rootContext()->setContextProperty("videoPipeline", &pipeline);
 

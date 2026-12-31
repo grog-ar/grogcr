@@ -177,3 +177,5 @@ third_party/nlohmann/*
 !third_party/nlohmann/json.hpp
 
 .qwen/
+*.log
+dist/

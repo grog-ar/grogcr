@@ -7,6 +7,7 @@
 #include <QSize>
 #include <QMutex>
 #include <QTimer>
+#include <QStringList>
 #include <QVariantList>
 #include <QVector>
 #include <gst/gst.h>
@@ -83,8 +84,13 @@ signals:
 	void bitrateKbpsChanged();
 
 private:
-    void teardown();
+    void teardown(bool keepPortalSession = false);
     void pollBus();
+    // B11: пересоздание сессии со следующим декодером при отказе приёмного тракта.
+    void restartWithNextDecoder();
+#ifdef GROGAR_HAVE_PORTAL
+    void startPortalSource(quint32 nodeId);
+#endif
     void setError(const QString &text);
     void setCurrentSource(const QString &text);
     void setPending(bool value);
@@ -120,8 +126,11 @@ private:
                                gpointer userData);
     static void onPadAdded(GstElement *webrtc, GstPad *pad, gpointer userData);
     static void onPadCapsReady(GstPad *pad, GParamSpec *spec, gpointer userData);
-    static GstPadProbeReturn onReceiveBlockProbe(GstPad *pad, GstPadProbeInfo *info,
-                                                 gpointer userData);
+	static GstPadProbeReturn onReceiveBlockProbe(GstPad *pad, GstPadProbeInfo *info,
+											  gpointer userData);
+	// B43: правка результата CAPS-запроса, уходящего в pipewiresrc.
+	static GstPadProbeReturn onSourceCapsQuery(GstPad *pad, GstPadProbeInfo *info,
+											gpointer userData);
     static void onOfferCreated(GstPromise *promise, gpointer userData);
 
     VideoSourceModel *sources_ = nullptr;
@@ -146,6 +155,13 @@ private:
     SignalingClient *signaling_ = nullptr;
     GstElement *webrtc_ = nullptr;
     GstPad *pendingPad_ = nullptr;
+    // B11: атрибуция ошибок с bus. Элементы принадлежат bin, ссылок не держим;
+    // векторы очищаются в teardown до уничтожения пайплайна.
+    QVector<GstElement *> receiveChain_; // depay, parser, decoder, queue, output
+    QVector<GstElement *> mainChain_;    // источник → … → webrtcbin/приёмник
+    QString receiveDecoderName_;
+    // Отказавшие на потоке декодеры не выбираем до конца процесса.
+    QStringList decoderFallbackSkip_;
      // B12: поля пишутся из потокового потока (onPadAdded) и читаются/обнуляются
  // из main-thread (clearReceiveProbe) — доступ только под receiveProbeMutex_.
  // receiveProbeAllowed_ = false на время teardown: запрещает установку probe
@@ -164,6 +180,7 @@ private:
 #ifdef GROGAR_HAVE_PORTAL
     ScreenCastPortal *portal_ = nullptr;
     quint32 pendingPortalTypes_ = 0;
+    quint32 portalNodeId_ = 0; // B11: рестарт сессии без системного диалога
     int portalFd_ = -1;
 #endif
 

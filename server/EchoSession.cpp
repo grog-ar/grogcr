@@ -13,6 +13,12 @@ using json = nlohmann::json;
 namespace {
 
 constexpr auto kPliMinInterval = std::chrono::milliseconds(250);
+// B9: публичный WS сканируют. Лимиты до разбора JSON + дедлайн offer закрывают
+// дешёвые флуд/idle-векторы. Offer с кандидатами — единицы КиБ, 16 КиБ с запасом.
+constexpr size_t kMaxMessageBytes = 16 * 1024;
+constexpr int kMaxJsonDepth = 32;
+constexpr unsigned kMaxMessagesPerSecond = 50; // trickle-берсты кандидатов ~20–30
+constexpr auto kOfferDeadline = std::chrono::seconds(10);
 
 // Диапазон UDP-портов ICE: на VPS открыт только 50000:50100/udp, случайный
 // порт из полного диапазона фаервол не пропустит.
@@ -59,14 +65,59 @@ void EchoSession::start()
     });
 
     std::printf("[session %llu] signaling connected from %s\n",
-                static_cast<unsigned long long>(id_), ws_->remoteAddress().value_or("?").c_str());
+	static_cast<unsigned long long>(id_), ws_->remoteAddress().value_or("?").c_str());
+}
+
+// B9: WS без offer — типичный след интернет-сканера. Вызывающий держит сильную
+// ссылку; close() вне mutex_ (инвариант). С offer сессия живёт по правилам PC.
+void EchoSession::expireIfStale(std::chrono::steady_clock::time_point now)
+{
+	{
+		std::lock_guard lock(mutex_);
+		if (closed_ || pc_ || now - created_ < kOfferDeadline)
+		return;
+	}
+	std::fprintf(stderr, "[session %llu] no offer within deadline, closing\n",
+	static_cast<unsigned long long>(id_));
+	close();
 }
 
 void EchoSession::onWsMessage(const std::string &text)
 {
-    json msg;
-    try {
-        msg = json::parse(text);
+	// B9: дешёвые проверки до parse. Лимит размера ограничивает и глубину рекурсии
+	// парсера/деструктора DOM (открытый P3 по вложенности).
+	if (text.size() > kMaxMessageBytes) {
+		sendError("message too large");
+		close();
+		return;
+	}
+	// Грубая оценка глубины без разбора строк: скобки внутри строк дают ложный
+	// плюс, но последствие — только разрыв соединения, не пропуск атаки.
+	int depth = 0;
+	for (char c : text) {
+		if (c == '{' || c == '[') {
+			if (++depth > kMaxJsonDepth) {
+				sendError("JSON too deep");
+				close();
+				return;
+			}
+		} else if (c == '}' || c == ']') {
+			--depth;
+		}
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - rateWindowStart_ >= std::chrono::seconds(1)) {
+		rateWindowStart_ = now;
+		messagesInWindow_ = 0;
+	}
+	if (++messagesInWindow_ > kMaxMessagesPerSecond) {
+		sendError("message rate exceeded");
+		close();
+		return;
+	}
+	json msg;
+	try {
+		msg = json::parse(text);
     } catch (const std::exception &e) {
         sendError(std::string("invalid JSON: ") + e.what());
         return;
@@ -278,35 +329,34 @@ void EchoSession::onTrackMessage(rtc::binary data)
         handleRtp(data);
 }
 
-void EchoSession::handleRtp(const rtc::binary &data)
+void EchoSession::handleRtp(rtc::binary &data)
 {
-    const std::span<const std::byte> packet(data);
-    if (packet.size() < rtp::kHeaderSize)
-        return;
-
-    if (!clientSsrc_) {
-        clientSsrc_ = rtp::ssrc(packet);
-        // Свежий IDR в начале кэша: первый GOP может начаться не с ключевого кадра.
-        requestKeyframe();
-    }
-
-    const uint8_t pt = rtp::payloadType(packet);
-    if (pt != ulpfecPt_) {
-        const rtp::PayloadBlock block = rtp::unwrapRed(pt, rtp::payload(packet), redPt_);
-        bool keyframe = false;
-        if (const auto it = codecs_.find(block.payloadType); it != codecs_.end())
-            keyframe = rtp::isKeyframe(it->second, block.data);
-        if (keyframe)
-            std::printf("[session %llu] keyframe, previous GOP: %zu packets\n",
-                        static_cast<unsigned long long>(id_), gop_.currentGopPackets());
-        gop_.push(std::vector<std::byte>(data.begin(), data.end()), keyframe);
-    }
-
-    // Эхо: тот же пакет обратно, SSRC — серверный, чтобы не столкнуться с отправителем.
-    std::vector<std::byte> out(data.begin(), data.end());
-    rtp::setSsrc(out, serverSsrc_);
-    try {
-        track_->send(out.data(), out.size());
+	const std::span<std::byte> packet(data);
+	if (packet.size() < rtp::kHeaderSize)
+		return;
+	if (!clientSsrc_) {
+		clientSsrc_ = rtp::ssrc(packet);
+		// Свежий IDR в начале кэша: первый GOP может начаться не с ключевого кадра.
+		requestKeyframe();
+	}
+	// B4: кэш нужен только подписчикам (этап 2). В эхо не копируем пакет и не
+	// разбираем RED на каждом RTP; заодно уходит printf на каждый keyframe (B9).
+	if (cacheGop_) {
+		const uint8_t pt = rtp::payloadType(packet);
+		if (pt != ulpfecPt_) {
+			const rtp::PayloadBlock block = rtp::unwrapRed(pt, rtp::payload(packet), redPt_);
+			bool keyframe = false;
+			if (const auto it = codecs_.find(block.payloadType); it != codecs_.end())
+			keyframe = rtp::isKeyframe(it->second, block.data);
+			gop_.push(std::vector<std::byte>(data.begin(), data.end()), keyframe);
+		}
+	}
+	// B4: вторая копия убрана — SSRC правится прямо в буфере колбэка (data принадлежит
+	// onTrackMessage, после send он не используется). Эхо: SSRC серверный, чтобы не
+	// столкнуться с отправителем.
+	rtp::setSsrc(packet, serverSsrc_);
+	try {
+		track_->send(data.data(), data.size());
     } catch (const std::exception &e) {
         // Трек мог закрыться внутри libdatachannel до прихода колбэка onClosed;
         // закрытие сессии сделает сам колбэк, здесь только не роняем его поток.

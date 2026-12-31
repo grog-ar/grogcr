@@ -73,6 +73,10 @@ struct Capture
     DWORD parentPid = 0;
     HANDLE stopEvent = nullptr;
     int exitCode = 0;
+    // B46: READY печатаем только после первого кадра (см. onFirstFrame/emitReady).
+    // Поля читаются/пишутся только из главного цикла — отдельный лок не нужен.
+    bool ready = false;
+    guint readyTimeoutId = 0;
     // Free-threaded пул вызывает FrameArrived из нескольких потоков сразу.
     std::mutex mutex;
 };
@@ -232,6 +236,46 @@ private:
     volatile LONG refs_ = 1;
 };
 
+// B46: d3d11ipcsink создаёт IPC-сервер и отдаёт caps только после первого
+// кадра. Если напечатать READY раньше (сразу после PLAYING), клиент начнёт
+// negotiation без caps от сервера и зафиксирует заглушку 320x240. Поэтому
+// READY печатаем лишь когда первый буфер дошёл до sink-пада.
+gboolean emitReady(gpointer user)
+{
+    auto &capture = *static_cast<Capture *>(user);
+    if (capture.ready)
+        return G_SOURCE_REMOVE;
+    capture.ready = true;
+    if (capture.readyTimeoutId) {
+        g_source_remove(capture.readyTimeoutId);
+        capture.readyTimeoutId = 0;
+    }
+    std::printf("READY\n");
+    std::fflush(stdout);
+    return G_SOURCE_REMOVE;
+}
+
+// Окно может не отдавать кадры (например, свёрнуто). Без таймаута клиент
+// навсегда остался бы в «Запуск захвата окна…».
+gboolean readyTimeout(gpointer user)
+{
+    auto &capture = *static_cast<Capture *>(user);
+    capture.readyTimeoutId = 0;
+    if (capture.ready)
+        return G_SOURCE_REMOVE;
+    std::fprintf(stderr, "Окно не отдаёт кадры (возможно, свёрнуто)\n");
+    capture.exitCode = 1;
+    g_main_loop_quit(capture.loop);
+    return G_SOURCE_REMOVE;
+}
+
+// Первый буфер на sink-паде: планируем READY в главном цикле и снимаем probe.
+GstPadProbeReturn onFirstFrame(GstPad *, GstPadProbeInfo *, gpointer user)
+{
+    g_main_context_invoke(nullptr, emitReady, user);
+    return GST_PAD_PROBE_REMOVE;
+}
+
 bool startCapture(Capture &capture, HWND window, const char *pipeName)
 {
     ComPtr<WGC::IGraphicsCaptureSessionStatics> sessionStatics;
@@ -328,6 +372,13 @@ bool startCapture(Capture &capture, HWND window, const char *pipeName)
     if (!gst_element_link(capture.appsrc, sink)) {
         std::fprintf(stderr, "Не согласовали appsrc -> d3d11ipcsink\n");
         return false;
+    }
+
+    // B46: READY — по первому кадру на sink-паде, а не сразу после PLAYING.
+    if (GstPad *sinkPad = gst_element_get_static_pad(sink, "sink")) {
+        gst_pad_add_probe(sinkPad, GST_PAD_PROBE_TYPE_BUFFER, onFirstFrame,
+                          &capture, nullptr);
+        gst_object_unref(sinkPad);
     }
 
     if (!configureOutput(capture, size.Width, size.Height)) {
@@ -428,12 +479,13 @@ int main(int argc, char *argv[])
 
     HANDLE watchdog = CreateThread(nullptr, 0, watchParent, &capture, 0, nullptr);
 
+    // B46: READY печатает emitReady по первому кадру; если кадров нет — таймаут.
+    capture.readyTimeoutId = g_timeout_add_seconds(5, readyTimeout, &capture);
+
     if (gst_element_set_state(capture.pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
         std::fprintf(stderr, "Не удалось запустить пайплайн захвата\n");
         return 1;
     }
-    std::printf("READY\n");
-    std::fflush(stdout);
 
     g_main_loop_run(capture.loop);
 

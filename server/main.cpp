@@ -13,11 +13,14 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "EchoSession.h"
 
 namespace {
-
+// B9: потолок одновременных сессий. Для эхо-прототипа 64 с запасом;
+// с комнатами (этап 2) станет конфигом. Отказ — немедленное закрытие WS.
+constexpr size_t kMaxSessions = 64;
 std::atomic<bool> g_stop{ false };
 
 void onSignal(int)
@@ -54,18 +57,26 @@ int main(int argc, char **argv)
     std::atomic<uint64_t> nextId{ 1 };
 
     server.onClient([&](std::shared_ptr<rtc::WebSocket> ws) {
-        const uint64_t id = nextId.fetch_add(1);
-        auto session = std::make_shared<EchoSession>(id, std::move(ws), announceIp,
-                                                     [&](uint64_t closedId) {
-                                                         std::lock_guard lock(mutex);
-                                                         sessions.erase(closedId);
-                                                     });
-        {
-            std::lock_guard lock(mutex);
-            sessions.emplace(id, session);
-        }
-        session->start();
-    });
+		const uint64_t id = nextId.fetch_add(1);
+		// ws копируем, не move: при отказе по лимиту сокет ещё нужен нам.
+		auto session = std::make_shared<EchoSession>(id, ws, announceIp,
+													 [&](uint64_t closedId) {
+														 std::lock_guard lock(mutex);
+														 sessions.erase(closedId);
+													 });
+		{
+			std::lock_guard lock(mutex);
+			// B9: проверка и вставка под одним локом — без гонки двух onClient.
+			// Отказ до start(): колбэки не навешены, сессия просто уничтожится.
+			if (sessions.size() >= kMaxSessions) {
+				std::fprintf(stderr, "Лимит сессий (%zu), соединение отклонено\n", kMaxSessions);
+				ws->close();
+				return;
+			}
+			sessions.emplace(id, session);
+		}
+		session->start();
+	});
 
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
@@ -74,8 +85,21 @@ int main(int argc, char **argv)
     if (!announceIp.empty())
         std::printf("Анонсируемый IP: %s\n", announceIp.c_str());
 
-    while (!g_stop.load())
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    while (!g_stop.load()) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		// B9: сносим WS без offer по дедлайну. Снапшот сильных ссылок: close() зовёт
+		// onClosed_ → erase под тем же mutex — тикать под локом нельзя (дедлок).
+		std::vector<std::shared_ptr<EchoSession>> snapshot;
+		{
+			std::lock_guard lock(mutex);
+			snapshot.reserve(sessions.size());
+			for (const auto &entry : sessions)
+				snapshot.push_back(entry.second);
+		}
+		const auto now = std::chrono::steady_clock::now();
+		for (const auto &session : snapshot)
+			session->expireIfStale(now);
+	}
 
     std::printf("Остановка…\n");
     server.stop();
