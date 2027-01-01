@@ -27,14 +27,22 @@ add_library(grogar-chat-core STATIC
     src/QueryParser.cpp
     src/MarkdownRenderer.h
     src/MarkdownRenderer.cpp
+    src/MockFeed.h
+    src/MockFeed.cpp
+    src/ChatModel.h
+    src/ChatModel.cpp
 )
 target_include_directories(grogar-chat-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(grogar-chat-core PUBLIC Qt6::Core Qt6::Sql grogar-md4qt)
 
 # Тесты: исполняемые файлы на assert + CTest (COMMON: без новых фреймворков).
 enable_testing()
-foreach(t tst_localcache tst_queryparser tst_markdownrenderer)
+foreach(t tst_localcache tst_queryparser tst_markdownrenderer tst_mockfeed tst_chatmodel)
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE grogar-chat-core)
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
+
+# Путь к фикстурам зашиваем в тест: QFINDTESTDATA тянет QtTest, а он нам не нужен.
+target_compile_definitions(tst_mockfeed PRIVATE
+    GROGAR_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")

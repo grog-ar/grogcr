@@ -43,5 +43,13 @@ inline std::string jsonEscape(std::string_view s) {
 }
 inline std::string jsonStr(std::string_view s) { return "\"" + jsonEscape(s) + "\""; }
 
+// Обрезка пробелов по краям (ASCII). Значения внутри строки не трогаются.
+inline std::string trim(std::string_view s) {
+    std::size_t b = 0, e = s.size();
+    while (b < e && (s[b]==' '||s[b]=='\t'||s[b]=='\n'||s[b]=='\r')) ++b;
+    while (e > b && (s[e-1]==' '||s[e-1]=='\t'||s[e-1]=='\n'||s[e-1]=='\r')) --e;
+    return std::string(s.substr(b, e - b));
+}
+
 } // namespace detail
 } // namespace grogar

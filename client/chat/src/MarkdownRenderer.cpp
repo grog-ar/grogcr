@@ -48,6 +48,18 @@ QString wrapStyle(int opts, const QString &html)
     return out;
 }
 
+// id() у md4qt — ключ словаря "#<метка>/<path>/<fileName>" (link_image_parser.cpp:
+// u = '#' + label; url = u + '/' + path + fileName). render() зовёт parse с пустыми
+// path/fileName, поэтому хвост — ровно один '/'. Показываем метку: [^1].
+QString footnoteLabel(QString id)
+{
+    if (id.startsWith(QLatin1Char('#')))
+        id.remove(0, 1);
+    if (id.endsWith(QLatin1Char('/')))
+        id.chop(1);
+    return id;
+}
+
 QString plainText(const MD::Block::Items &items)
 {
     QString out;
@@ -82,6 +94,10 @@ QString plainText(const MD::Block::Items &items)
                 out += img->text().isEmpty() ? img->url() : img->text();
             break;
         }
+        case MD::ItemType::FootnoteRef:
+            out += QStringLiteral("[%1]").arg(footnoteLabel(
+                static_cast<const MD::FootnoteRef *>(item.data())->id()));
+            break;
         default: {
             if (const auto *b = dynamic_cast<const MD::Block *>(item.data()))
                 out += plainText(b->items());
@@ -175,8 +191,8 @@ QString inlineHtml(const MD::Block::Items &items, QStringList *mathOut)
             out += esc(static_cast<const MD::RawHtml *>(item.data())->text());
             break;
         case MD::ItemType::FootnoteRef:
-            out += esc(QStringLiteral("[^%1]").arg(
-                static_cast<const MD::FootnoteRef *>(item.data())->id()));
+            out += esc(QStringLiteral("[%1]").arg(footnoteLabel(
+                static_cast<const MD::FootnoteRef *>(item.data())->id())));
             break;
         case MD::ItemType::Anchor:
         case MD::ItemType::PageBreak:

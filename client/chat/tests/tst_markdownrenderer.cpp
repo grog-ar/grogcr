@@ -162,19 +162,31 @@ int main(int argc, char **argv)
 
     // Блочный сырой HTML: литеральный текст; точный хвост не нормируем.
     {
-        const auto blocks = r.render(QStringLiteral("<div>x</div>"));
+        const QString md = QStringLiteral("<div>x</div>");
+        const auto blocks = r.render(md);
+        const auto m = blocks.isEmpty() ? QVariantMap{} : blocks.at(0).toMap();
+        const QString html = m.value(QStringLiteral("html")).toString();
+        if (blocks.size() != 1 || m.value(QStringLiteral("type")).toString() != QStringLiteral("paragraph")
+            || !html.startsWith(QStringLiteral("&lt;div&gt;")))
+            qDebug().noquote() << "FAIL raw-html-block\nMD:" << asciiSafe(md)
+                               << "\nACTUAL:" << dump(blocks);
         CHECK(blocks.size() == 1);
-        const auto m = blocks.at(0).toMap();
         CHECK(m.value(QStringLiteral("type")).toString() == QStringLiteral("paragraph"));
-        CHECK(m.value(QStringLiteral("html")).toString().startsWith(QStringLiteral("&lt;div&gt;")));
+        CHECK(html.startsWith(QStringLiteral("&lt;div&gt;")));
         qInfo() << "OK: сырой html блок";
     }
-    // Сноска: ссылка-текст в абзаце; определение не обязано рендериться блоком.
+    // Сноска: id() у md4qt — ключ "#^1/", метку вырезает рендер (T14).
+    // Определение сноски блоком не рендерим (волна 1) — проверяем только ссылку.
     {
-        const auto blocks = r.render(QStringLiteral("текст[^1]\n\n[^1]: сноска"));
+        const QString md = QStringLiteral("текст[^1]\n\n[^1]: сноска");
+        const auto blocks = r.render(md);
+        const QString html = blocks.isEmpty() ? QString()
+            : blocks.at(0).toMap().value(QStringLiteral("html")).toString();
+        if (blocks.isEmpty() || html != QStringLiteral("текст[^1]"))
+            qDebug().noquote() << "FAIL footnote\nMD:" << asciiSafe(md)
+                               << "\nACTUAL:" << dump(blocks);
         CHECK(!blocks.isEmpty());
-        CHECK(blocks.at(0).toMap().value(QStringLiteral("html")).toString()
-                  .contains(QStringLiteral("[^1]")));
+        CHECK(html == QStringLiteral("текст[^1]"));
         qInfo() << "OK: сноска";
     }
 

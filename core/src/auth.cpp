@@ -1,6 +1,7 @@
 #include "grogar/auth.h"
 #include "grogar/acl.h"
 #include "grogar/audit.h"
+#include "grogar/events.h"
 #include "crypto.h"
 #include "util.h"
 #include <condition_variable>
@@ -171,6 +172,9 @@ Result<Id> AuthService::createAccount(std::string_view login, std::string_view p
                 .bindInt(5, callNow(now_)).run();
     if (!r.ok()) return std::move(r).error();
     Id id = db_.lastInsertRowid();
+    r = appendAudit(db_, 0, "account.create", "account", id,
+                    "{\"login\":" + detail::jsonStr(ln.value()) + "}", callNow(now_));
+    if (!r.ok()) return std::move(r).error();
     r = tx.commit();
     if (!r.ok()) return std::move(r).error();
     return id;
@@ -368,21 +372,35 @@ Status AuthService::resetPassword(Id actorId, Id targetId, std::string_view newP
 Status AuthService::setNickname(Id accountId, std::string_view nickname) {
     auto vn = validNickname(nickname);
     if (!vn.ok()) return vn;
+    TimeMs at = callNow(now_);
+    Tx tx(db_);
+    if (!tx.active()) return tx.commit();
     auto st = db_.prepare("UPDATE accounts SET nickname=? WHERE id=?");
     if (!st.ok()) return std::move(st).error();
     auto r = st.value().bindText(1, nickname).bindInt(2, accountId).run();
     if (!r.ok()) return r;
     if (db_.changes() == 0) return makeError(ErrorCode::NotFound, "аккаунт не найден");
-    return okStatus();
+    auto ev = appendEvent(db_, "account.updated",
+                          "{\"accountId\":" + std::to_string(accountId) +
+                          ",\"nickname\":" + detail::jsonStr(nickname) + "}", at);
+    if (!ev.ok()) return std::move(ev).error();
+    return tx.commit();
 }
 
 Status AuthService::setColor(Id accountId, std::uint32_t rgb) {
+    TimeMs at = callNow(now_);
+    Tx tx(db_);
+    if (!tx.active()) return tx.commit();
     auto st = db_.prepare("UPDATE accounts SET color=? WHERE id=?");
     if (!st.ok()) return std::move(st).error();
     auto r = st.value().bindInt(1, rgb & 0xFFFFFFu).bindInt(2, accountId).run();
     if (!r.ok()) return r;
     if (db_.changes() == 0) return makeError(ErrorCode::NotFound, "аккаунт не найден");
-    return okStatus();
+    auto ev = appendEvent(db_, "account.updated",
+                          "{\"accountId\":" + std::to_string(accountId) +
+                          ",\"color\":" + std::to_string(rgb & 0xFFFFFFu) + "}", at);
+    if (!ev.ok()) return std::move(ev).error();
+    return tx.commit();
 }
 
 Result<AccountInfo> AuthService::account(Id accountId) {

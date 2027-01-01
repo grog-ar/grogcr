@@ -1,0 +1,12 @@
+// Фикстура mock-ленты Grogar (волна 1). Конверт — CONTRACTS §2.
+// Строка mock.directory — справочник фикстуры, не протокол.
+{"v":2,"ev":"mock.directory","d":{"accounts":[{"id":1,"login":"felprim"},{"id":2,"login":"ivan"},{"id":3,"login":"maria"}],"nodes":[{"id":10,"name":"общий","parentId":0},{"id":20,"name":"шахматы","parentId":0},{"id":21,"name":"дебюты","parentId":20},{"id":30,"name":"флуд","parentId":0}]}}
+{"v":2,"ev":"message.created","seq":101,"d":{"messageId":1,"nodeId":10,"authorId":2,"body":"Всем привет! Это **первое** сообщение.","createdAt":1798675200000}}
+{"v":2,"ev":"message.created","seq":102,"d":{"messageId":2,"nodeId":10,"authorId":3,"body":"Привет, @felprim :smile:","createdAt":1798675260000}}
+{"v":2,"ev":"message.created","seq":103,"d":{"messageId":3,"nodeId":10,"authorId":1,"body":"Ответ на два сообщения сразу.\n\n```cpp\nint x = 42;\n```","createdAt":1798675320000,"parents":[1,2]}}
+{"v":2,"ev":"message.created","seq":104,"d":{"messageId":4,"nodeId":20,"authorId":2,"body":"| партия | результат |\n| --- | :-: |\n| 1 | 1-0 |","createdAt":1798675380000,"pinned":true}}
+{"v":2,"ev":"message.created","seq":105,"d":{"messageId":5,"nodeId":21,"authorId":3,"body":"- [x] выучить дебют\n- [ ] выиграть партию","createdAt":1798675440000,"hasAttachment":true}}
+{"v":2,"ev":"message.created","seq":106,"d":{"messageId":6,"nodeId":30,"authorId":1,"body":"Формула в резерве: $a^2+b^2$","createdAt":1798675500000}}
+{"v":2,"ev":"message.edited","seq":107,"d":{"messageId":2,"body":"Привет, @felprim :smile: (исправлено)","editedAt":1798675560000}}
+{"v":2,"ev":"message.deleted","seq":108,"d":{"messageId":6,"deletedAt":1798675620000}}
+{"v":2,"ev":"message.created","seq":109,"d":{"messageId":7,"nodeId":10,"authorId":3,"body":"> цитата из первого\n\nОтвет графом.","createdAt":1798675680000,"parents":[1]}}

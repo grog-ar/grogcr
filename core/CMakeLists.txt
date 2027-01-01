@@ -29,11 +29,15 @@ add_library(grogar-core STATIC
     src/roles.cpp
     src/invites.cpp
     src/channels.cpp
+    src/events.cpp
+    src/messages.cpp
+    src/readstate.cpp
+    src/presence.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/schema_sql.cpp
 )
 target_include_directories(grogar-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_include_directories(grogar-core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-# nlohmann/json — вендоренный single-header (подключается с коммита 4).
+# nlohmann/json — вендоренный single-header; ядро пока пишет плоский JSON вручную.
 target_include_directories(grogar-core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../third_party)
 target_link_libraries(grogar-core PUBLIC
     PkgConfig::SQLITE3
@@ -92,5 +96,30 @@ if(GROGAR_CORE_TESTS)
     foreach(case create_tree depth_limit manage_perms move_rules
                  remove_rules acl_bits acl_effect reads)
         add_test(NAME channels.${case} COMMAND test_channels ${case})
+    endforeach()
+
+    add_executable(test_events test/test_events.cpp)
+    target_link_libraries(test_events PRIVATE grogar-core)
+    foreach(case append_read cursor_gap empty_journal ahead_cursor tx_atomicity)
+        add_test(NAME events.${case} COMMAND test_events ${case})
+    endforeach()
+
+    add_executable(test_messages test/test_messages.cpp)
+    target_link_libraries(test_messages PRIVATE grogar-core)
+    foreach(case send_nonce send_validation parents_graph edit_rules tombstone
+                 delete_any_perm history_page history_budget reactions pins)
+        add_test(NAME messages.${case} COMMAND test_messages ${case})
+    endforeach()
+
+    add_executable(test_readstate test/test_readstate.cpp)
+    target_link_libraries(test_readstate PRIVATE grogar-core)
+    foreach(case mark_read_monotonic mark_all_subtree muted_mentions unread_count)
+        add_test(NAME readstate.${case} COMMAND test_readstate ${case})
+    endforeach()
+
+    add_executable(test_presence test/test_presence.cpp)
+    target_link_libraries(test_presence PRIVATE grogar-core)
+    foreach(case invisible offline_erase multi)
+        add_test(NAME presence.${case} COMMAND test_presence ${case})
     endforeach()
 endif()
